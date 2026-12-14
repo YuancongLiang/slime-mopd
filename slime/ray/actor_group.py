@@ -1,6 +1,7 @@
 import copy
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -95,6 +96,10 @@ class RayTrainGroup:
                 )
 
             env_vars["LD_PRELOAD"] = dynlib_path
+            conda_lib_dir = os.path.join(sys.prefix, "lib")
+            env_vars["LD_LIBRARY_PATH"] = os.pathsep.join(
+                path for path in (conda_lib_dir, env_vars.get("LD_LIBRARY_PATH", os.environ.get("LD_LIBRARY_PATH"))) if path
+            )
             env_vars["TMS_INIT_ENABLE"] = "1"
             env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "1"
 
@@ -174,6 +179,12 @@ class RayTrainGroup:
             self.args.finetune = False
             self.args.no_load_optim = self.args.no_save_optim
             self.args.no_load_rng = False
+
+    def get_opd_policy_version(self):
+        versions = ray.get([actor.get_opd_policy_version.remote() for actor in self._actor_handlers])
+        if not versions or any(v != versions[0] for v in versions):
+            raise ValueError("Learner ranks disagree on the published student policy")
+        return versions[0]
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""

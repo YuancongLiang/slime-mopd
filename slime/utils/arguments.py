@@ -1252,11 +1252,25 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             OPD is orthogonal to advantage estimators and can be applied on top of
             any estimator (GRPO, PPO, etc.) by adding a KL penalty to advantages.
             """
+            parser.add_argument("--opd-objective", choices=["sampled", "full_vocab_reverse_kl"], default="sampled")
+            parser.add_argument("--opd-config", type=str, default=None, help="Versioned full-vocabulary OPD YAML.")
+            parser.add_argument("--opd-domain-config", type=str, default=None,
+                                help="Teacher/domain YAML for sampled OPD; endpoints are SGLang server roots.")
+            parser.add_argument("--opd-metrics-interval", type=int, default=20,
+                                help="Sample OPD GPU timings every N rollout batches; 0 disables GPU timing.")
+            parser.add_argument("--opd-metrics-warmup", type=int, default=2)
+            parser.add_argument("--opd-metrics-dir", type=str, default=None,
+                                help="OPD JSONL directory; defaults to --save.")
+            parser.add_argument("--opd-benchmark-id", type=str, default=None)
+            parser.add_argument("--opd-benchmark-teacher-id", type=str, default=None,
+                                help="Common immutable teacher identity for matched sampled/full replay comparisons.")
+            parser.add_argument("--opd-refresh-replay-targets", action="store_true",
+                                help="Recompute sampled teacher targets when replaying saved trajectories.")
             parser.add_argument(
                 "--use-opd",
                 action="store_true",
                 default=False,
-                help="Enable on-policy distillation (OPD). Must specify --opd-type when enabled.",
+                help="Enable OPD. Sampled mode requires --opd-type; full-vocabulary mode requires --opd-config.",
             )
             parser.add_argument(
                 "--opd-type",
@@ -1934,7 +1948,7 @@ def slime_validate_args(args):
             )
 
     # Validate on-policy distillation (OPD) arguments
-    if args.use_opd:
+    if args.use_opd and getattr(args, "opd_objective", "sampled") == "sampled":
         if args.opd_type is None:
             raise ValueError("--opd-type must be specified when --use-opd is enabled. Choose 'sglang' or 'megatron'.")
 
@@ -1960,7 +1974,7 @@ def slime_validate_args(args):
                     "--opd-teacher-load should not be set when --opd-type=sglang. "
                     "In sglang mode, teacher log-probs are obtained from external server during rollout."
                 )
-    else:
+    elif not args.use_opd:
         # If OPD is not enabled, opd_teacher_load should not be set
         if args.opd_teacher_load is not None:
             raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
@@ -2216,6 +2230,14 @@ def slime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    if getattr(args, "opd_objective", "sampled") != "sampled" or getattr(args, "opd_config", None):
+        from slime.opd.config import configure
+        configure(args)
+
+    if getattr(args, "opd_domain_config", None):
+        from slime.opd.sampled import configure
+        configure(args)
 
     if args.eval_max_context_len is None:
         logger.info(

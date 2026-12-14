@@ -52,6 +52,8 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     # A recovery boundary must wait for async model writes to finish before it
     # can declare earlier batches safe to discard.
     force_sync = straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
+    if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
+        force_sync = True
     if straw_checkpoint and (Path(args.save) / "rollout" / f"committed_{rollout_id}.json").exists():
         raise FileExistsError("Refusing to overwrite a committed straw checkpoint")
     if actor_trains:
@@ -116,7 +118,10 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-    for name in ("queue_state", "builder_state"):
+    names = ["queue_state", "builder_state"]
+    if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
+        names.append("opd_state")
+    for name in names:
         item = root / "rollout" / f"{name}_{rollout_id}.json"
         if not item.exists():
             raise ValueError(f"Missing {name} checkpoint")

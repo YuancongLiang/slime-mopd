@@ -193,6 +193,22 @@ async def prepare_workspace(sb: Sandbox, workdir: str, md: dict) -> str:
     create the agent user here too -- it is idempotent.
     """
     await agent_sandbox.ensure_agent_user(sb, workdir)
+    if md.get("protocol") == PROTOCOL_SWEBENCH and (
+        os.environ.get("SWE_CONDA_ENV") or os.environ.get("SWE_CONDA_ROOT")
+    ):
+        conda_root = os.environ.get("SWE_CONDA_ROOT", "/opt/miniconda3")
+        conda_env = os.environ.get("SWE_CONDA_ENV", "testbed")
+        env_dir = shlex.quote(f"{workdir}/.harness")
+        await sb.exec(
+            f"test -f {shlex.quote(conda_root + '/etc/profile.d/conda.sh')} && test -x {shlex.quote(conda_root + '/envs/' + conda_env + '/bin/python')} && mkdir -p {env_dir}",
+            user="agent",
+            check=True,
+        )
+        await sb.write_file(
+            f"{workdir}/.harness/env.sh",
+            f"source {shlex.quote(conda_root + '/etc/profile.d/conda.sh')}\nconda activate {shlex.quote(conda_env)}\n",
+            user="agent",
+        )
     if md.get("protocol") == PROTOCOL_SCALESWE:
         grading = md.get("grading") or {}
         swepro = grading.get("swepro")

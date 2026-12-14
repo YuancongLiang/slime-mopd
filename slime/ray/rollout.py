@@ -1,4 +1,4 @@
-import itertools
+import copy
 import logging
 import time
 import uuid
@@ -12,6 +12,7 @@ from slime.data.transport import DiskPayloadRef, accept_raw_rollout, check_rollo
 from slime.observability import logging_utils
 from slime.observability.logging_utils import configure_logger, init_tracking
 from slime.observability.rollout_data_utils import (
+    flatten_rollout_samples,
     load_debug_rollout_data,
     save_debug_rollout_data,
     validate_rollout_id_annotated,
@@ -314,6 +315,22 @@ class RolloutManager:
     def get_num_rollout_per_epoch(self):
         return len(self.data_source) // self.args.rollout_batch_size
 
+    def generate_sync_mopd(self, rollout_id, expected_version, evaluation=False):
+        from slime.opd.synchronous_policy import run_bound_batch
+
+        return run_bound_batch(self, rollout_id, expected_version, evaluation=evaluation)
+
+    def _record_opd_metrics(self, rollout_id, data):
+        from slime.observability.opd_metrics import workload_metrics
+
+        if not hasattr(self, "_opd_batches"):
+            self._opd_batches = {}
+        domain_key = getattr(self.args, "opd_resolved", {}).get("domain_key", "domain")
+        self._opd_batches[rollout_id] = workload_metrics(data, domain_key)
+
+    def pop_opd_metrics(self, rollout_id):
+        return self._opd_batches.pop(rollout_id)
+
     def generate(self, rollout_id):
         start_time = time.time()
         self.rollout_id = rollout_id
@@ -339,6 +356,8 @@ class RolloutManager:
             if batch.converted is not None:
                 # Conversion already succeeded: reuse rewards and tokens and
                 # build only the partitions for this trainer's DP layout.
+                if getattr(self.args, "use_opd", False):
+                    self._record_opd_metrics(rollout_id, self.recovery.load_raw(rollout_id))
                 return self.batch_builder.replay_converted(
                     (
                         batch.converted
@@ -353,6 +372,13 @@ class RolloutManager:
                 self.batch_builder.raw_ref = batch.raw
         else:
             data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+            if self.args.load_debug_rollout_data and getattr(self.args, "use_opd", False) and (
+                self.args.opd_objective == "full_vocab_reverse_kl" or self.args.opd_refresh_replay_targets
+            ):
+                from slime.opd.replay import prepare
+                from slime.utils.async_utils import run
+
+                run(prepare(self.args, data))
             save_debug_rollout_data(
                 self.args.save_debug_rollout_data,
                 data,
@@ -377,6 +403,8 @@ class RolloutManager:
         if self.args.debug_rollout_only:
             # if debug rollout only, we don't convert samples to train data and directly return
             return
+        if getattr(self.args, "use_opd", False):
+            self._record_opd_metrics(rollout_id, data)
         cached = self.batch_builder.begin(
             data, replay=self.recovery is not None and rollout_id in self.recovery.batches
         )
@@ -396,7 +424,12 @@ class RolloutManager:
         set_current_rollout_id(rollout_id)
         self.health_monitoring_resume()
 
-        result = call_rollout_fn(self.eval_generate_rollout, self.args, rollout_id, self.data_source, evaluation=True)
+        eval_args = self.args
+        if getattr(self.args, "opd_resolved", None):
+            eval_args = copy.copy(self.args)
+            eval_args.custom_rm_path = None
+            eval_args.custom_reward_post_process_path = None
+        result = call_rollout_fn(self.eval_generate_rollout, eval_args, rollout_id, self.data_source, evaluation=True)
         if self.serving is not None:
             # Evaluation shares the engines, so it needs the same cleanup before
             # subsequent training controls can use the local handle snapshot.
@@ -563,9 +596,7 @@ class RolloutManager:
             # set the same rollout_id on every sibling so the loss reducer counts
             # the rollout once instead of N times.
             validate_rollout_id_annotated(data)
-            # flatten the data if it is a list of lists
-            while data and isinstance(data[0], list):
-                data = list(itertools.chain.from_iterable(data))
+            data = flatten_rollout_samples(data)
 
         return data, metrics
 

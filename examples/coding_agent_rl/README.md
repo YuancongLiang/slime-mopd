@@ -292,3 +292,32 @@ can validate real trajectories against an already-running SGLang server without
 starting trainers; run it with `--help` for its inputs. The
 [coding-agent CI test](https://thudm.github.io/slime/developer_guide/ci.html#coding-agent-training)
 covers real Codex and Claude Code training, token provenance and optimizer updates.
+
+## Synchronous E2B training
+
+The synchronous launchers use E2B by default. Set `SLIME_AGENT_E2B_TEMPLATE_FROM_IMAGE=true`
+to use the sample image as the local template. The single-node launchers enable
+this option and select the SWE-bench `testbed` Conda environment. Set
+`SWE_CONDA_ROOT` or `SWE_CONDA_ENV` for other images, or set `SWE_CONDA_ENV=""`
+for an image with no activation step.
+
+```bash
+export HF_CHECKPOINT=/path/to/Qwen3.6-35B-A3B
+export REF_MODEL_PATH=/path/to/Qwen3.6-35B-A3B_torch_dist
+export PROMPT_DATA=/path/to/swe-bench-verified-smoke.jsonl
+export SLIME_AGENT_NODE_TARBALL=/path/to/node-v22.x-linux-x64.tar.xz
+export SLIME_AGENT_CC_TARBALL=/path/to/anthropic-ai-claude-code-local-linux-x64.tgz
+export E2B_API_KEY=your-local-key
+VALIDATE_ONLY=1 bash examples/coding_agent_rl/run_qwen36_35b_a3b_swe_1node.sh
+```
+
+Remove `VALIDATE_ONLY=1` to start a run. The launchers for Qwen3.5-2B and
+Qwen3.8-27B share the same eight-node script and validation mode. They use
+`examples.coding_agent_rl.rewards.post_process_rewards` to normalize each
+trajectory once before broadcasting its reward to all segments.
+
+For mini-SWE-agent, set `SWE_AGENT=mini_swe` or use sample metadata
+`{"agent":"mini_swe"}`. Set `SLIME_AGENT_MINI_ROOT` to a clean checkout
+of mini-SWE-agent v2.0.0 at `ce91a8c6449bc5a686df8f6b7ee8ca9433d893bc`
+with its dependencies available on rollout workers. The harness uses the
+Chat Completions adapter and grades the submitted patch.

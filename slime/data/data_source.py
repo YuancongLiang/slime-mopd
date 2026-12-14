@@ -101,9 +101,20 @@ class RolloutDataSource(DataSource):
         else:
             self.dataset = None
 
+        self.opd_sampler = None
+        if getattr(args, "opd_resolved", None) and args.use_opd:
+            from slime.opd.sampling import DomainSampler
+
+            if self.dataset is None:
+                raise ValueError("Weighted OPD sampling requires --prompt-data")
+            self.opd_sampler = DomainSampler(self.dataset.samples, args.opd_resolved, args.rollout_seed, args.rollout_shuffle)
+
     def get_samples(self, num_samples):
-        # TODO further improve code
-        if self.dataset is not None:
+        if self.opd_sampler is not None:
+            prompt_samples = [self.dataset.samples[i] for i in self.opd_sampler.draw(num_samples)]
+            self.sample_offset += num_samples
+            self.epoch_id = self.sample_offset // len(self.dataset)
+        elif self.dataset is not None:
             if self.sample_offset + num_samples <= len(self.dataset):
                 prompt_samples = self.dataset.samples[self.sample_offset : self.sample_offset + num_samples]
                 self.sample_offset += num_samples
@@ -146,6 +157,9 @@ class RolloutDataSource(DataSource):
                 name: copy.deepcopy(getattr(self, name))
                 for name in ("sample_offset", "epoch_id", "sample_group_index", "sample_index", "metadata")
             }
+            if self.opd_sampler is not None:
+                state["opd_sampler"] = self.opd_sampler.state_dict()
+                state["opd_cursor_identity"] = self.opd_sampler.cursor_identity
             if hasattr(self, "buffer"):
                 state["buffer"] = copy.deepcopy(self.buffer)
             state["consumers"] = {
@@ -159,12 +173,24 @@ class RolloutDataSource(DataSource):
                     consumer.resume()
 
     def load_state_dict(self, state):
+        if self.opd_sampler is not None and "opd_sampler" not in state:
+            raise ValueError("Checkpoint has no OPD sampler state")
         for name, value in state.items():
-            if name == "consumers":
+            if name == "opd_sampler":
+                if self.opd_sampler is None:
+                    raise ValueError("Cannot restore an OPD sampler into an unweighted dataset")
+                self.opd_sampler.load_state_dict(value)
+            elif name == "opd_cursor_identity":
+                if self.opd_sampler is None or value != self.opd_sampler.cursor_identity:
+                    raise ValueError("OPD sampler config/dataset changed")
+            elif name == "opd_buffer":
+                # v0.3.2 serialized buffered samples as plain dictionaries.
+                self.buffer = [[Sample.from_dict(sample) for sample in group] for group in value]
+            elif name == "consumers":
                 self._restored_consumers = value
             else:
                 setattr(self, name, value)
-        if self.args.rollout_shuffle and self.dataset is not None:
+        if self.opd_sampler is None and self.args.rollout_shuffle and self.dataset is not None:
             # Rebuild the saved epoch's ordering before reading from its cursor.
             self.dataset.shuffle(self.epoch_id)
 

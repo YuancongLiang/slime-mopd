@@ -8,7 +8,6 @@ but only a committed model checkpoint can release those replay pins.
 
 import copy
 import hashlib
-import itertools
 import json
 import os
 import uuid
@@ -21,7 +20,7 @@ import torch
 from slime.data.checkpoint import RestorePlan
 from slime.data.tensor import materialize_tensor_refs
 from slime.data.transport import DiskPayloadRef, RawRolloutRef, pack_rollout_payload, rollout_store
-from slime.observability.rollout_data_utils import load_debug_rollout_data
+from slime.observability.rollout_data_utils import flatten_rollout_samples, load_debug_rollout_data
 
 RECOVERY_NAMESPACE = "slime-training-recovery"
 
@@ -413,9 +412,7 @@ class TrainingRecovery:
             from slime.data.transport import load_rollout_samples
 
             data = load_rollout_samples(reference)
-            while data and isinstance(data[0], list):
-                data = list(itertools.chain.from_iterable(data))
-            return data
+            return flatten_rollout_samples(data)
         return load_debug_rollout_data(reference, rollout_id=rollout_id)
 
     def load_converted(self, rollout_id):

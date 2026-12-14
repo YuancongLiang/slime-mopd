@@ -1,9 +1,12 @@
 import logging
+import time
 
 import ray
 
 from slime.data.checkpoint import save_checkpoint
 from slime.observability.logging_utils import configure_logger, finish_tracking, init_tracking
+from slime.observability.opd_metrics import PipelineMetrics
+from slime.opd.config import enabled as full_vocab_opd
 from slime.ray.placement_group import create_rollout_manager, create_training_models
 from slime.utils.arguments import parse_args
 from slime.utils.cleanup import Cleanup
@@ -11,6 +14,12 @@ from slime.utils.misc import should_run_periodic_action
 
 
 def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+    if full_vocab_opd(args):
+        from train_mopd import train_loop
+
+        return train_loop(args, pgs, rollout_manager, num_rollout_per_epoch)
+
+    opd_metrics = PipelineMetrics(args)
     release_train = args.release_train
 
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
@@ -48,6 +57,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
+        opd_metrics.begin()
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
 
         if args.offload_rollout:
@@ -56,23 +66,26 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if release_train:
             actor_model.create()
 
+        learner_results = []
         actor_trains = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
         if args.use_critic:
             value_refs = critic_model.async_train(rollout_id, rollout_data_ref)
             if actor_trains:
-                ray.get(actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs))
+                learner_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs))
             else:
                 ray.get(value_refs)
         else:
-            ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            learner_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
         ray.get(rollout_manager.training_completed.remote(rollout_id))
 
+        excluded_s = 0.0
         if release_train or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
+            save_start = time.perf_counter()
             save_checkpoint(
                 args,
                 rollout_id,
@@ -81,6 +94,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 rollout_manager,
                 actor_trains=actor_trains,
             )
+
+            excluded_s = time.perf_counter() - save_start
 
         offload_train(actor_trains)
         if args.offload_rollout and not release_train:
@@ -95,12 +110,20 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if args.offload_rollout:
             ray.get(rollout_manager.onload_kv.remote())
 
+        if getattr(args, "use_opd", False) and not args.debug_rollout_only:
+            workload = ray.get(rollout_manager.pop_opd_metrics.remote(rollout_id))
+            opd_metrics.finish(rollout_id, learner_results, workload, excluded_s)
+
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))
 
 
 def main(args, restore_plan):
     """Own the attempt's exit policy; actors only clean up their own resources."""
+    if full_vocab_opd(args):
+        from train_mopd import validate_coordinator
+
+        validate_coordinator(args)
     with Cleanup() as cleanup:
         init_tracking(args)
         startup = None

@@ -207,6 +207,8 @@ class RolloutQueueController:
                     state = torch.load(path, map_location="cpu", weights_only=False)
                     restore_dataset_cursor(self.producer, state, shuffle=self.args.rollout_shuffle)
                 except Exception as error:
+                    if getattr(self.producer, "opd_sampler", None) is not None:
+                        raise
                     logger.warning("Cannot restore dataset cursor %s: %s; dataset starts at offset 0", path, error)
         if self.producer.dataset is not None and not len(self.producer.dataset):
             raise ValueError("Queue rollout dataset is empty after filtering")
@@ -221,6 +223,8 @@ class RolloutQueueController:
                     "metadata",
                 )
             }
+            if sampler := getattr(self.producer, "opd_sampler", None):
+                self._initial_cursor["opd_cursor_identity"] = sampler.cursor_identity
         return self.producer
 
     def configuration(self):
@@ -493,10 +497,16 @@ class RolloutQueueController:
             # Start from the last committed cursor: a failed refill may have
             # advanced the in-memory source without successfully enqueueing it.
             state = self.queue.producer_state("dataset")
-            for key, value in (state["cursor"] if state else self._initial_cursor).items():
-                setattr(source, key, copy.deepcopy(value))
-            if source.dataset is not None and self.args.rollout_shuffle:
-                source.dataset.shuffle(source.epoch_id)
+            saved_cursor = state["cursor"] if state else self._initial_cursor
+            if getattr(source, "opd_sampler", None) or "opd_cursor_identity" in saved_cursor:
+                from slime.data.rewind import restore_dataset_cursor
+
+                restore_dataset_cursor(source, saved_cursor, shuffle=self.args.rollout_shuffle)
+            else:
+                for key, value in saved_cursor.items():
+                    setattr(source, key, copy.deepcopy(value))
+                if source.dataset is not None and self.args.rollout_shuffle:
+                    source.dataset.shuffle(source.epoch_id)
             start = source.sample_group_index
             # Bounded refill, without unused index reservations held in readers.
             count = min(max(count, 8), 64)
@@ -529,6 +539,8 @@ class RolloutQueueController:
                     "metadata",
                 )
             }
+            if sampler := getattr(source, "opd_sampler", None):
+                cursor["opd_cursor_identity"] = sampler.cursor_identity
             # Commit tasks and the advanced cursor together, so a failed refill
             # cannot skip dataset inputs on the next attempt.
             self.queue.submit_tasks(

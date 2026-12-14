@@ -16,10 +16,18 @@ def restore_dataset_cursor(producer, cursor, *, shuffle):
     counters = ("sample_offset", "epoch_id", "sample_group_index", "sample_index")
     if any(type(cursor[key]) is not int or cursor[key] < 0 for key in counters):
         raise ValueError("Dataset cursor counters must be nonnegative integers")
-    if producer.dataset is not None and cursor["sample_offset"] > len(producer.dataset):
+    sampler = getattr(producer, "opd_sampler", None)
+    if sampler is not None:
+        if cursor.get("opd_cursor_identity") != sampler.cursor_identity:
+            raise ValueError("OPD sampler configuration or dataset differs from the saved cursor")
+        if producer.sample_offset != cursor["sample_offset"]:
+            sampler.rewind(cursor["sample_offset"])
+    elif "opd_cursor_identity" in cursor:
+        raise ValueError("Cannot restore a weighted OPD cursor without a sampler")
+    elif producer.dataset is not None and cursor["sample_offset"] > len(producer.dataset):
         raise ValueError("Dataset cursor offset exceeds the dataset size")
     state = {key: copy.deepcopy(cursor[key]) for key in (*counters, "metadata")}
-    if producer.dataset is not None and shuffle:
+    if sampler is None and producer.dataset is not None and shuffle:
         producer.dataset.shuffle(state["epoch_id"])
     for key, value in state.items():
         setattr(producer, key, value)
@@ -65,7 +73,7 @@ def regeneration_groups(groups, producer, cursor, *, shuffle):
                     restored.append(copy.deepcopy(ref.load()))
         elif all(sample.status == Sample.Status.PENDING and not sample.response_length for sample in samples):
             restored.append(copy.deepcopy(group))
-        elif type(producer) is RolloutDataSource and producer.dataset is not None:
+        elif type(producer) is RolloutDataSource and producer.dataset is not None and not getattr(producer, "opd_sampler", None):
             # Existing checkpoints predate original-input references. Re-read
             # their prompts from the saved dataset ordering, including metadata
             # that a generation hook may have changed on completed Samples.

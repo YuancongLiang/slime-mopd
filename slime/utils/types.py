@@ -144,6 +144,7 @@ class Sample:
     )
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
+    opd_target: dict | None = None  # Immutable external teacher hidden descriptor; no tensor payload.
 
     class Status(Enum):
         PENDING = "pending"

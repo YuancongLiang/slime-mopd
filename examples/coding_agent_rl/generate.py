@@ -5,7 +5,7 @@
 generate() is a four-stage orchestrator: swe.prepare_workspace + harness.run
 -> swe.git_diff -> swe.run_evaluation -> adapter.finish_session. The (harness,
 adapter) pair is chosen by sample.metadata.agent, falling back to SWE_AGENT
-(claude_code | codex); see _AGENTS below.
+(claude_code | codex | mini_swe); see _AGENTS below.
 Sandbox-side work is split across three layers: the provider-agnostic sandbox
 contract (slime.agent.sandbox), the swappable harness lifecycle
 (slime.agent.harness), and the SWE task layer (examples.coding_agent_rl.swe --
@@ -32,9 +32,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from slime.agent.adapters import AnthropicAdapter, ResponsesAdapter
+from slime.agent.adapters import AnthropicAdapter, OpenAIAdapter, ResponsesAdapter
 from slime.agent.aiohttp_threaded import FilteredAccessLogger, run_app_in_thread
 from slime.agent.harness import ClaudeCodeHarness, CodexHarness
+from slime.agent.harness.mini_swe import MiniSweHarness
 from slime.agent.sandbox import EXIT_TIME_BUDGET_EXCEEDED, Sandbox, SandboxTerminatedError
 from slime.observability.trace_utils import bind_trace, export_trace, import_trace, trace_span
 from slime.utils.misc import SingletonMeta, get_current_node_ip
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 logging.getLogger("e2b").setLevel(logging.WARNING)
 
 _AGENTS = {
+    "mini_swe": (MiniSweHarness, OpenAIAdapter),
     "claude_code": (ClaudeCodeHarness, AnthropicAdapter),
     "codex": (CodexHarness, ResponsesAdapter),
 }
@@ -295,7 +297,10 @@ async def _generate(args, base_sample: Sample, sampling_params: dict[str, Any], 
                     span.set("exit_code", agent_exit_code)
                 agent_metrics = await harness.collect_metrics(sb, workdir=md["workdir"])
                 with trace_span(base_sample, "patch_extract", record_error=False):
-                    diff_text = await swe.git_diff(sb, md["workdir"], baseline)
+                    if agent_name == "mini_swe":
+                        diff_text = await sb.read_file(f"{md['workdir']}/.harness/mini_submission.patch", user="agent")
+                    else:
+                        diff_text = await swe.git_diff(sb, md["workdir"], baseline)
 
             with trace_span(base_sample, "evaluation", record_error=False) as span:
                 reward, applied_cleanly = await swe.run_evaluation(

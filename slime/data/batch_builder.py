@@ -35,6 +35,7 @@ class BatchBuilder:
         self.rollout_id = -1
         self.raw_ref = None
         self.batch_id = None
+        self._pending_batches = {}
         self._plan = None
         self.custom_reward_post_process_func = None
         if self.args.custom_reward_post_process_path is not None:
@@ -55,6 +56,8 @@ class BatchBuilder:
 
         controller = self.controller
         self.batch_id = f"batch:{self.raw_ref.receipt.commit_id}"
+        if getattr(self.args, "opd_resolved", {}).get("prefetch_rollouts"):
+            self._pending_batches[self.rollout_id] = self.batch_id
         configuration = {
             name: getattr(self.args, name, None)
             for name in (
@@ -122,6 +125,8 @@ class BatchBuilder:
     def replay_converted(self, data, batch_id):
         """Rebuild only the trainer's schedule from the accepted conversion."""
         self.batch_id = batch_id
+        if batch_id is not None and getattr(self.args, "opd_resolved", {}).get("prefetch_rollouts"):
+            self._pending_batches[self.rollout_id] = batch_id
         return self.split_by_dp(data)
 
     def publish_converted(self, data):
@@ -142,7 +147,11 @@ class BatchBuilder:
         return reference
 
     def training_completed(self, rollout_id):
-        if self.batch_id is not None:
+        if rollout_id in self._pending_batches:
+            # One MOPD batch may already be generating while this one trains.
+            ray.get(self.controller.finish_batch.remote(self._pending_batches[rollout_id]))
+            del self._pending_batches[rollout_id]
+        elif self.batch_id is not None:
             if rollout_id != self.rollout_id:
                 raise ValueError("Training completion does not match the current batch")
             ray.get(self.controller.finish_batch.remote(self.batch_id))
@@ -437,6 +446,17 @@ class BatchBuilder:
         if samples[0].teacher_log_probs is not None:
             train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
 
+        if getattr(self.args, "use_opd", False):
+            from slime.opd.config import enabled
+
+            domain_key = getattr(self.args, "opd_resolved", {}).get("domain_key", "domain")
+            train_data["opd_domains"] = [(sample.metadata or {}).get(domain_key, "unknown") for sample in samples]
+            if enabled(self.args):
+                if any(sample.opd_target is None for sample in samples):
+                    raise ValueError("Full-vocabulary MOPD batch has samples without teacher targets")
+                train_data["opd_targets"] = [sample.opd_target for sample in samples]
+                train_data["weight_versions"] = [sample.weight_versions for sample in samples]
+
         if samples[0].metadata is not None:
             train_data["source_names"] = [get_source(sample) for sample in samples]
 
@@ -482,6 +502,9 @@ class BatchBuilder:
             "source_names",
             "prompt",
             "teacher_log_probs",
+            "opd_targets",
+            "opd_domains",
+            "weight_versions",
         ]
         if transport == "straw":
             from straw.protocol import digest

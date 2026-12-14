@@ -73,6 +73,10 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args = args
             return 0
 
+        if getattr(args, "opd_objective", "sampled") == "full_vocab_reverse_kl" and args.use_opd:
+            from slime.opd.config import configure
+            configure(args)
+
         if args.offload_train:
             monkey_patch_torch_dist()
         super().init(args, role, with_ref, with_opd_teacher)
@@ -157,6 +161,16 @@ class MegatronTrainRayActor(TrainRayActor):
             model_name=type(self.hf_config).__name__.lower() if self.args.model_name is None else self.args.model_name,
             quantization_config=getattr(self.hf_config, "quantization_config", None),
         )
+        if getattr(args, "opd_objective", "sampled") == "full_vocab_reverse_kl" and args.use_opd:
+            from slime.opd.state import load_state
+            args._opd_optimizer_steps = 0
+            args._opd_version_steps = {}
+            args._opd_teacher_heads = {}
+            if (state := load_state(args.load, loaded_rollout_id, args.opd_resolved)) is not None:
+                args._opd_optimizer_steps = state["optimizer_steps"]
+                args._opd_version_steps = state["version_steps"]
+                args._opd_teacher_heads = state["teacher_heads"]
+                self.weight_updater.weight_version = max(self.weight_updater.weight_version, state["latest_version"])
 
         # empty cache after initialization
         clear_memory()
@@ -404,14 +418,20 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.offload_train:
             self.wake_up()
 
+        from slime.observability.opd_metrics import finish_learner, get_collector
+        collector = get_collector()
+        if self.role == "actor":
+            collector.start(self.args, rollout_id)
+
         with timer("data_preprocess"):
             rollout_data = self._get_rollout_data(rollout_data_ref)
 
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)
         else:
-            self.train_actor(rollout_id, rollout_data, external_data=external_data)
-            result = None
+            with collector.time("learner"):
+                self.train_actor(rollout_id, rollout_data, external_data=external_data)
+            result = finish_learner(self.args)
 
         if self.args.offload_train:
             del rollout_data
@@ -475,14 +495,16 @@ class MegatronTrainRayActor(TrainRayActor):
                 if "teacher" in self.weights_backuper.backup_tags:
                     if self.args.use_routing_replay:
                         os.environ["ROUTING_REPLAY_STAGE"] = "fallthrough"
-                    self._switch_model("teacher")
-                    rollout_data.update(
-                        self.compute_log_prob(
-                            data_iterator,
-                            num_microbatches,
-                            store_prefix="teacher_",
+                    from slime.observability.opd_metrics import get_collector
+                    with get_collector().time("target_prepare"):
+                        self._switch_model("teacher")
+                        rollout_data.update(
+                            self.compute_log_prob(
+                                data_iterator,
+                                num_microbatches,
+                                store_prefix="teacher_",
+                            )
                         )
-                    )
 
                 self._switch_model("actor")
                 can_reuse_log_probs_in_loss = (
@@ -619,11 +641,36 @@ class MegatronTrainRayActor(TrainRayActor):
             # save must be durable rather than merely queued in the background.
             maybe_finalize_async_save(blocking=True)
 
+        if getattr(self.args, "opd_objective", "sampled") == "full_vocab_reverse_kl" and self.args.use_opd:
+            from slime.opd.megatron import unwrap
+            from slime.opd.state import save_state
+            local_heads = dict(self.args._opd_teacher_heads)
+            runtime = getattr(unwrap(self.model[0]), "_opd_targets", None)
+            if runtime is not None:
+                local_heads.update({name: {"version": version, "hash": value}
+                                    for (name, version), value in runtime.teacher_hashes.items()})
+            all_heads = [None] * dist.get_world_size()
+            dist.all_gather_object(all_heads, local_heads, group=get_gloo_group())
+            merged = {}
+            for heads in all_heads:
+                for name, value in heads.items():
+                    if name in merged and merged[name] != value:
+                        raise ValueError(f"Inconsistent teacher head for {name} across learner ranks")
+                    merged[name] = value
+            if dist.get_rank() == 0:
+                save_state(self.args.save, rollout_id, self.args.opd_resolved, self.args._opd_optimizer_steps,
+                           self.args._opd_version_steps, self.weight_updater.weight_version, merged)
+            dist.barrier(group=get_gloo_group())
+
         if self.args.save_hf is not None and self.role == "actor":
             save_hf_model_to_path(self.args, Path(self.args.save_hf.format(rollout_id=rollout_id)), self.model)
 
         if self.args.offload_train:
             self.sleep()
+
+    def get_opd_policy_version(self):
+        from slime.opd.synchronous_policy import published_version
+        return published_version(self)
 
     @timer
     def update_weights(self) -> None:
@@ -676,6 +723,10 @@ class MegatronTrainRayActor(TrainRayActor):
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
             self.weight_updater.update_weights()
+            if getattr(self.args, "opd_objective", "sampled") == "full_vocab_reverse_kl" and self.args.use_opd:
+                self.args._opd_version_steps[str(self.weight_updater.weight_version)] = self.args._opd_optimizer_steps
+                cutoff = self.args._opd_optimizer_steps - self.args.opd_resolved["max_policy_lag_optimizer_steps"]
+                self.args._opd_version_steps = {v: s for v, s in self.args._opd_version_steps.items() if s >= cutoff}
             print_memory("after update_weights")
 
         if reconnect_rollout_engines:
