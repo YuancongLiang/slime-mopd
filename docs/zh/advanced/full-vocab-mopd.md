@@ -1,6 +1,6 @@
 # 全词表 MOPD：实现与运行
 
-本页描述已经接入的接口。早期设计文档中的嵌套 YAML 仍是方案示意；实际配置参见 [full-vocab.yaml](../../../examples/on_policy_distillation/full-vocab.yaml)。
+0.4 迁移细节、A100 环境和分块实测见[迁移与性能验证](mopd-0.4.md)。早期设计文档中的嵌套 YAML 仍是方案示意；实际配置参见 [full-vocab.yaml](../../../examples/on_policy_distillation/full-vocab.yaml)。
 
 ## 实现范围
 
@@ -21,7 +21,7 @@ export PYTHONPATH="$MEGATRON_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 ```
 
-本机验证环境为 PyTorch 2.11.0+cu129、TileLang 0.1.11、A100-SXM4-80GB。选择 `backend: tilelang` 时需要与 CUDA 环境匹配的 TileLang；选择 `backend: torch` 可使用分块参考实现，不导入 TileLang。普通 sampled OPD 不增加此依赖。
+本机在 Slime 0.4、PyTorch 2.13.0+cu130、TileLang 0.1.12、A100-SXM4-80GB 上做了验证。选择 `backend: tilelang` 时需要与 CUDA 环境匹配的 TileLang；选择 `backend: torch` 可使用分块参考实现，不导入 TileLang。普通 sampled OPD 不增加此依赖。
 
 主布局：两个互通 IB 的节点分别放 8 卡 learner 和 8 卡 rollout；两个 TCP 节点运行 teacher 服务。teacher 不需要加入训练 Ray 集群，也不共享 learner WORLD。若 teacher 节点加入 Ray，不要重复分配已被独立 teacher 占用的 GPU。
 
@@ -48,6 +48,8 @@ CUDA_VISIBLE_DEVICES=0 bash examples/on_policy_distillation/serve-hidden.sh
 
 默认每副本最多 1024 个请求、约 8GiB 请求/目标预算、32K 上下文和 3600 秒 TTL；对应 `--opd-server-max-requests`、`--opd-server-max-bytes`、`--opd-server-max-context`、`--opd-server-ttl`。模型、CPU head、计算工作区和序列化临时内存另计。队列满返回 429，rollout 延迟获取目标，learner 消费时重新提交，避免整个 global batch 等待缓存腾空。单请求超预算直接拒绝，不截断序列。
 
+可选设置 `TEACHER_BATCH_TOKENS=8192` 或传入 `--opd-server-batch-tokens 8192`。教师把已排队的多条独立序列拼成一次前向，按输入总 token 数控制预算，不等待凑批。默认值 0 保留逐条处理。超出拼批预算且符合上下文限制的单条请求独立运行。缓存满时，learner 的缺失目标可抢占尚未被消费的预取项，正在计算和已有 learner 等待的目标受保护。可从 `/loads` 的 `counters` 查看 `prefill_batches` 和 `speculative_evictions`。
+
 ## 配置与数据
 
 `teachers` / `domains` 不限制为 7 个；每领域指向一个 teacher，可设非负有限权重。按权重比例随机抽样，不是每步严格等额配额，也不再次将采样权重乘到 loss 上。所有正权重领域必须有样本。
@@ -56,9 +58,9 @@ CUDA_VISIBLE_DEVICES=0 bash examples/on_policy_distillation/serve-hidden.sh
 {"prompt":[{"role":"user","content":"计算 12 × 13。"}],"metadata":{"domain":"math"}}
 ```
 
-默认读取 `metadata.domain`，用 `opd.domain_key` 更换字段名。使用 Slime 默认开启的 global dataset，不传 `--disable-rollout-global-dataset`。
+默认读取 `metadata.domain`，用 `opd.domain_key` 更换字段名。0.4 的加权采样从 `--prompt-data` 加载数据，恢复时校验数据集与采样配置。
 
-每轨迹只有一个 teacher。hidden 仅由负责样本的 learner TP rank 0 从网络获取，再在 TP group 内广播；teacher TP 可以不同于 learner TP。同一 microbatch 内按 teacher 聚合 response 行，再重建词表分片。有效词表从 HF text config 读取，仅排除 Megatron 对齐 padding。
+每轨迹只有一个 teacher。hidden 仅由负责样本的 learner TP rank 0 从网络获取，再在 TP group 内广播；teacher TP 可以不同于 learner TP。同一 microbatch 内只对 loss mask 非零的预测行做 head 计算，按 teacher 聚合后一次广播。有效词表从 HF text config 读取，仅排除 Megatron 对齐 padding。
 
 loss 按完整 rollout 的有效 response token 数归一化，再沿用 Slime 的全局 batch/梯度累积缩放。跨片段的完整 rollout 保持 `rollout_mask_sums` 分母。
 

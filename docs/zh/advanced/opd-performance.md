@@ -54,6 +54,8 @@ NUM_ROLLOUT=12 bash examples/on_policy_distillation/run-rtx6000d-7gpu-2teacher.s
 
 回放通过 `--load-debug-rollout-data` 自动进入 `debug_train_only`，不启动 student 生成引擎；full-vocabulary hidden 服务仍需运行。脚本默认 4 卡 learner，两次都使用 `--finetune` 从同一初始权重开始。单 teacher 比较示例：
 
+在 Slime 0.4 中，`run-opd-replay.sh` 将 `SAVE_DIR` 传给 `--opd-metrics-dir`，默认只写指标和所启用的实验日志。需要额外保存模型时，同时传入 `--save` 和 `--save-interval`。
+
 新脚本启用 `--opd-refresh-replay-targets`，使 sampled 回放重新取得当前冻结 teacher 的目标；原有 sampled debug 回放默认沿用已保存的数据。Full-vocabulary 回放始终刷新 hidden 目标。
 
 固定回放的 full YAML 使用 `prefetch_rollouts: false`，与 sampled 主控顺序一致；仓库示例已采用此值。工具也会校验这项条件，防止把下一批预取的收益算成 head/KL 算法差异。

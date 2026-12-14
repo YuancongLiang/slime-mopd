@@ -33,11 +33,12 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 if [[ -n ${MEGATRON_ROOT:-} ]]; then
   export PYTHONPATH="$MEGATRON_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/local-flash-attn.sh"
 source "${MODEL_PRESET:-scripts/models/qwen3.5-2B.sh}"
 source examples/on_policy_distillation/wandb-env.sh "qwen3.5-2B-opd-replay-$MODE"
 
 exec python "$ENTRY" "${MODEL_ARGS[@]}" "${WANDB_ARGS[@]}" "${OBJECTIVE_ARGS[@]}" \
-  --hf-checkpoint "$HF_CHECKPOINT" --load "$STUDENT_CHECKPOINT" --save "$SAVE_DIR" --finetune \
+  --hf-checkpoint "$HF_CHECKPOINT" --load "$STUDENT_CHECKPOINT" --opd-metrics-dir "$SAVE_DIR" --finetune \
   --actor-num-nodes 1 --actor-num-gpus-per-node "${LEARNER_GPUS:-4}" --rollout-num-gpus 1 \
   --tensor-model-parallel-size "${LEARNER_TP:-1}" --pipeline-model-parallel-size 1 \
   --context-parallel-size 1 --expert-model-parallel-size 1 --expert-tensor-parallel-size 1 \
@@ -49,7 +50,7 @@ exec python "$ENTRY" "${MODEL_ARGS[@]}" "${WANDB_ARGS[@]}" "${OBJECTIVE_ARGS[@]}
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
   --optimizer adam --lr "${LEARNING_RATE:-1e-6}" --lr-decay-style constant \
   --kl-coef 0 --entropy-coef 0 --attention-dropout 0 --hidden-dropout 0 \
-  --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \
+  "${SLIME_FA2_TRAIN_ARGS[@]}" --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \
   --use-opd --opd-refresh-replay-targets --opd-metrics-warmup 2 --opd-metrics-interval "${OPD_METRICS_INTERVAL:-1}" \
   --opd-benchmark-id "${OPD_BENCHMARK_ID:-qwen35-2b-fixed-v1}" \
   --opd-benchmark-teacher-id "$OPD_BENCHMARK_TEACHER_ID" "$@"

@@ -12,6 +12,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 if [[ -n ${MEGATRON_ROOT:-} ]]; then
   export PYTHONPATH="$MEGATRON_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/local-flash-attn.sh"
 source "$MODEL_PRESET"
 
 exec torchrun --standalone --nproc-per-node="$TEACHER_TP" -m slime.opd.teacher_server \
@@ -19,7 +20,7 @@ exec torchrun --standalone --nproc-per-node="$TEACHER_TP" -m slime.opd.teacher_s
   --debug-train-only --actor-num-nodes 1 --actor-num-gpus-per-node "$TEACHER_TP" \
   --hf-checkpoint "$HF_CHECKPOINT" --load "$TEACHER_CHECKPOINT" \
   --opd-server-id "$TEACHER_ID" --opd-server-version "$TEACHER_VERSION" \
-  --opd-server-port "$TEACHER_PORT" \
+  --opd-server-port "$TEACHER_PORT" --opd-server-batch-tokens "${TEACHER_BATCH_TOKENS:-0}" \
   --tensor-model-parallel-size "$TEACHER_TP" --pipeline-model-parallel-size 1 \
   --context-parallel-size 1 --expert-model-parallel-size 1 --expert-tensor-parallel-size 1 \
   --bf16 --micro-batch-size 1 --global-batch-size 1 --rollout-batch-size 1 --num-rollout 0 \

@@ -15,7 +15,7 @@ export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
 
 # torch_memory_saver is preloaded into colocated workers and links against the
 # conda CUDA runtime. Keep that runtime visible to every subprocess it spawns.
-if [[ -n "${CONDA_PREFIX:-}" && -e "${CONDA_PREFIX}/lib/libcudart.so.12" ]]; then
+if [[ -n "${CONDA_PREFIX:-}" && ( -e "${CONDA_PREFIX}/lib/libcudart.so.12" || -e "${CONDA_PREFIX}/lib/libcudart.so.13" ) ]]; then
   export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 if [[ -z "${TRITON_LIBCUDA_PATH:-}" ]]; then
@@ -28,6 +28,7 @@ export CUDA_HOME="${CUDA_HOME:-${CONDA_PREFIX:-/usr/local/cuda}}"
 export CUDA_DRIVER_LIB_DIR="${CUDA_DRIVER_LIB_DIR:-${TRITON_LIBCUDA_PATH:-/usr/lib/x86_64-linux-gnu}}"
 export LIBRARY_PATH="${CUDA_DRIVER_LIB_DIR}${CONDA_PREFIX:+:${CONDA_PREFIX}/lib}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
 export PYTHONPATH="${SLIME_DIR}:${MEGATRON_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+source "${SLIME_DIR}/scripts/local-flash-attn.sh"
 # TE recursively searches CUDA_HOME for each library. On an NFS Conda prefix
 # that walks all site-packages; point it directly to the installed CUDA libs.
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
@@ -478,7 +479,7 @@ keys = (
     "SWE_CC_PROMPT",
     "SWE_TRAIN_PROTOCOL",
     "SLIME_AGENT_SANDBOX_IMAGE_METADATA_KEY",
-    "MEGATRON_ROOT",
+    "MEGATRON_ROOT", "NVTE_FLASH_ATTN_V4",
     "LD_LIBRARY_PATH", "TRITON_LIBCUDA_PATH", "LIBRARY_PATH", "CUDA_HOME", "CUDA_DRIVER_LIB_DIR",
     "PATH", "CONDA_PREFIX", "RAY_ADDRESS", "CUDNN_HOME", "NVRTC_HOME", "CURAND_HOME",
     "WANDB_API_KEY", "WANDB_BASE_URL",

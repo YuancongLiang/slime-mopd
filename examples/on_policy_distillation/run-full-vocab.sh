@@ -12,6 +12,7 @@ export PYTHONUNBUFFERED=1
 if [[ -n ${MEGATRON_ROOT:-} ]]; then
   export PYTHONPATH="$MEGATRON_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/local-flash-attn.sh"
 source "$MODEL_PRESET"
 source "$(dirname -- "${BASH_SOURCE[0]}")/wandb-env.sh" "$(basename -- "$MODEL_PRESET" .sh)-full-vocab"
 
@@ -35,6 +36,6 @@ exec python train_mopd.py \
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
   --optimizer adam --lr "${LEARNING_RATE:-1e-6}" --lr-decay-style constant \
   --kl-coef 0 --entropy-coef 0 --attention-dropout 0 --hidden-dropout 0 \
-  --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \
+  "${SLIME_FA2_TRAIN_ARGS[@]}" --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \
   "${WANDB_ARGS[@]}" \
   "$@"
