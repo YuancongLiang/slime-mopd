@@ -34,20 +34,24 @@ if [[ -n ${MEGATRON_ROOT:-} ]]; then
   export PYTHONPATH="$MEGATRON_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/local-flash-attn.sh"
-source "${MODEL_PRESET:-scripts/models/qwen3.5-2B.sh}"
-source examples/on_policy_distillation/wandb-env.sh "qwen3.5-2B-opd-replay-$MODE"
+MODEL_PRESET=${MODEL_PRESET:-scripts/models/qwen3.5-2B.sh}
+source "$MODEL_PRESET"
+source examples/on_policy_distillation/wandb-env.sh "$(basename -- "$MODEL_PRESET" .sh)-opd-replay-$MODE"
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/parallelism.sh"
+opd_parallel_args "${LEARNER_TP:-1}" "${LEARNER_EP:-1}" "${LEARNER_ETP:-1}" "${LEARNER_GPUS:-4}"
+opd_recompute_args
 
 exec python "$ENTRY" "${MODEL_ARGS[@]}" "${WANDB_ARGS[@]}" "${OBJECTIVE_ARGS[@]}" \
   --hf-checkpoint "$HF_CHECKPOINT" --load "$STUDENT_CHECKPOINT" --opd-metrics-dir "$SAVE_DIR" --finetune \
   --actor-num-nodes 1 --actor-num-gpus-per-node "${LEARNER_GPUS:-4}" --rollout-num-gpus 1 \
-  --tensor-model-parallel-size "${LEARNER_TP:-1}" --pipeline-model-parallel-size 1 \
-  --context-parallel-size 1 --expert-model-parallel-size 1 --expert-tensor-parallel-size 1 \
+  "${OPD_PARALLEL_ARGS[@]}" \
   --prompt-data "$PROMPT_DATA" --input-key prompt --metadata-key metadata --apply-chat-template \
   --rollout-batch-size "${GLOBAL_BATCH:-64}" --global-batch-size "${GLOBAL_BATCH:-64}" \
   --n-samples-per-prompt 1 --num-rollout "${NUM_ROLLOUT:-12}" --load-debug-rollout-data "$REPLAY_DATA" \
   --bf16 --micro-batch-size 1 --use-dynamic-batch-size --max-tokens-per-gpu "${PACKED_TOKENS:-4096}" \
   --seq-length 8192 --max-position-embeddings 8192 --rollout-temperature 1 \
-  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+  "${OPD_RECOMPUTE_ARGS[@]}" \
   --optimizer adam --lr "${LEARNING_RATE:-1e-6}" --lr-decay-style constant \
   --kl-coef 0 --entropy-coef 0 --attention-dropout 0 --hidden-dropout 0 \
   "${SLIME_FA2_TRAIN_ARGS[@]}" --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \

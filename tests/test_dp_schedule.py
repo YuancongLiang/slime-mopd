@@ -324,3 +324,20 @@ def test_rejects_when_fewer_rollouts_than_gbs():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ep,align", [(2, True), (2, False), (1, True)])
+def test_opd_ep_length_alignment_within_optimizer_step(ep, align):
+    args = make_args()
+    args.expert_model_parallel_size = ep
+    args.opd_objective = "full_vocab_reverse_kl"
+    args.opd_resolved = {"ep_align_microbatches": align}
+    lengths = [3, 11, 11, 3, 3, 11, 11, 3]
+    parts, indices, nmb, gbs = build_dp_schedule(
+        args, make_tp(dp_size=2), lengths, global_batch_size=4, rollout_indices=list(range(8))
+    )
+    assert nmb == [2, 2] and gbs == [4, 4]
+    assert parts[0] == ([2, 0, 6, 4] if ep > 1 and align else [0, 2, 4, 6])
+    assert parts[1] == [1, 3, 5, 7]
+    assert_invariants(parts, indices, nmb, dp_size=2, expected_global_sample_indices=range(8), total_lengths=lengths)

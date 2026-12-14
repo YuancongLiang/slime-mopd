@@ -90,3 +90,25 @@ def test_pipeline_records_successful_counts_and_resumes_checkpoint_boundary(tmp_
     assert records[0]["opd/conditions"]["gpu"] == "test"
     assert records[0]["opd/conditions"]["student_temperature"] == 0.8
     assert records[0]["perf/opd_kl"] is None
+
+
+def test_ep_balance_matches_only_simultaneous_peers_and_includes_non_tp_leaders():
+    def record(group, leader, lengths, rows):
+        return {
+            "leader": leader,
+            "counters": {"head_dp_received_bytes": 16},
+            "observations": {},
+            "ep_load": {"group": group, "size": 2, "input": lengths, "routed": rows},
+        }
+
+    records = [
+        record(0, True, [1, 9], [5, 5]),
+        record(0, False, [9, 1], [5, 5]),
+        record(2, True, [3, 3], [7, 1]),
+        record(2, False, [3, 3], [1, 7]),
+    ]
+    result = aggregate(records)
+    assert result["ep_input_balance"] == pytest.approx(32 / 48)
+    assert result["ep_routed_balance"] == pytest.approx(36 / 48)
+    assert result["head_dp_received_bytes"] == 64
+    assert "ep_input_balance" not in aggregate(records[:1])

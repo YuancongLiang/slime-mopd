@@ -1,0 +1,225 @@
+"""MoE target sharing, EP traffic and end-to-end gradient checks on a small GPT."""
+
+import os
+from argparse import Namespace
+from datetime import timedelta
+from unittest.mock import patch
+
+import httpx
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from safetensors.torch import save
+
+from slime.opd.protocol import request_id
+
+NUM_GPUS = 2
+
+
+def _ep_worker(rank, rendezvous, world):
+    torch.cuda.set_device(rank)
+    if torch.cuda.get_device_capability()[0] == 8:
+        os.environ.setdefault("NVTE_FLASH_ATTN_V4", "0")
+    from megatron.core import mpu, tensor_parallel
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from slime.backends.megatron_utils.data import DataIterator, get_batch
+    from slime.observability.opd_metrics import get_collector
+    from slime.opd.expert_parallel import ep_targets
+    from slime.opd.megatron import Targets, distillation_head, loss
+    from slime.utils.distributed_utils import init_gloo_group
+
+    dist.init_process_group(
+        "nccl", init_method=rendezvous, rank=rank, world_size=world, timeout=timedelta(seconds=120)
+    )
+    init_gloo_group()
+    tp = world // 2
+    mesh = dict(tensor_model_parallel_size=tp, expert_model_parallel_size=world, expert_tensor_parallel_size=1)
+    mpu.initialize_model_parallel(**mesh)
+    dp_rank = mpu.get_data_parallel_rank()
+    tp_rank = mpu.get_tensor_model_parallel_rank()
+    tensor_parallel.model_parallel_cuda_manual_seed(123)
+    try:
+        options = dict(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            num_moe_experts=4,
+            **mesh,
+            sequence_parallel=tp > 1,
+            moe_grouped_gemm=True,
+            moe_ffn_hidden_size=64,
+            moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
+            moe_aux_loss_coeff=0.0,
+            moe_router_dtype="fp32",
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            hidden_dropout=0,
+            attention_dropout=0,
+            gradient_accumulation_fusion=False,
+            add_bias_linear=False,
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=4, moe_grouped_gemm=True)
+
+        def make_model(**kwargs):
+            cfg = TransformerConfig(**options, **kwargs)
+            model = GPTModel(
+                cfg,
+                spec,
+                vocab_size=128,
+                max_sequence_length=64,
+                share_embeddings_and_output_weights=False,
+                parallel_output=False,
+                position_embedding_type="rope",
+            )
+            return DistributedDataParallel(
+                cfg, DistributedDataParallelConfig(grad_reduce_in_fp32=True), model.cuda().bfloat16()
+            )
+
+        student = make_model(recompute_granularity="selective", recompute_modules=["moe_act"])
+        reference = make_model()
+        reference.module.load_state_dict(student.module.state_dict())
+        teacher = torch.randn(128, 64, generator=torch.Generator().manual_seed(900), dtype=torch.bfloat16) * 0.05
+        identity = {"model_hash": "a", "tokenizer_hash": "b", "hidden_size": 64, "vocab_size": 128}
+        info = identity | dict(protocol=1, teacher_id="a", version="v1", head_hash="a" * 64)
+        args = Namespace(
+            hf_checkpoint="test",
+            opd_resolved=dict(
+                teachers={"a": dict(version="v1", endpoints=["http://teacher"])},
+                ep_share_heads=True,
+                ep_prefetch_hidden=True,
+                timeout_seconds=10,
+                backend="tilelang",
+                chunk_tokens=4,
+                head_cache_bytes=2**20,
+                student_temperature=1.0,
+                teacher_temperature=1.0,
+                coefficient=1.0,
+            ),
+        )
+        lengths = [7, 13] if dp_rank == 0 else [11, 5]
+        data = dict(
+            total_lengths=lengths,
+            response_lengths=[3, 3],
+            loss_masks=[],
+            tokens=[],
+            _opd_cpu_inputs=[],
+            opd_targets=[],
+            micro_batch_indices=[[0], [1]],
+        )
+        table, seen = {}, []
+        for i, total in enumerate(lengths):
+            tokens = torch.arange(total) + dp_rank + i
+            mask = torch.tensor([1, 0, 1], dtype=torch.int)
+            key = request_id("a", "v1", tokens.tolist(), 3)
+            table[key] = torch.randn(
+                3, 64, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(500 + dp_rank + i)
+            )
+            data["tokens"].append(tokens.cuda())
+            data["loss_masks"].append(mask.cuda())
+            data["_opd_cpu_inputs"].append((tokens, mask))
+            data["opd_targets"].append(dict(teacher_id="a", version="v1", endpoint="http://teacher", request_id=key))
+
+        def respond(req):
+            if req.url.path == "/info":
+                return httpx.Response(200, json=info)
+            if req.method == "DELETE":
+                return httpx.Response(204)
+            seen.append(req.url.path)
+            if req.url.path == "/head":
+                start, count = (int(req.url.params[k]) for k in ("start", "count"))
+                assert start == tp_rank * count
+                payload = {"head": teacher[start : start + count]}
+            else:
+                payload = {"hidden": table[req.url.path.split("/")[-1]]}
+            return httpx.Response(200, content=save(payload), headers={"X-OPD-Head": info["head_hash"]})
+
+        with patch("slime.opd.megatron.model_identity", return_value=identity):
+            runtime = Targets(args)
+        runtime.client.close()
+        runtime.client = httpx.Client(transport=httpx.MockTransport(respond))
+        student.module._opd_targets = runtime
+        iterator = DataIterator(data, data["micro_batch_indices"])
+        get_collector().start(Namespace(use_opd=True), 0)
+        with ep_targets(args, student, data):
+            for i in range(2):
+                batch = get_batch(iterator, list(data), pad_multiplier=4)
+                kwargs = dict(
+                    input_ids=batch["tokens"],
+                    position_ids=None,
+                    attention_mask=None,
+                    labels=None,
+                    packed_seq_params=batch["packed_seq_params"],
+                    loss_mask=batch["full_loss_masks"],
+                )
+                student.zero_grad_buffer()
+                reference.zero_grad_buffer()
+                mask = batch["loss_masks"][0]
+                with distillation_head(args, student, batch):
+                    actual = student(**kwargs)
+                actual, _ = loss(args, batch, actual, lambda x, mask=mask: (x * mask).sum() / 2)
+                actual.backward()
+                student.finish_grad_sync()
+                hidden = table[data["opd_targets"][i]["request_id"]].cuda()
+                pos = lengths[i] - 4
+                p = reference(**kwargs)[0, pos : pos + 3].float().log_softmax(-1)
+                q = (hidden @ teacher.cuda().t()).float().log_softmax(-1)
+                expected = ((p.exp() * (p - q)).sum(-1) * mask).sum() / 2
+                expected.backward()
+                reference.finish_grad_sync()
+                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+                expert_norm = 0
+                for (name, param), ref in zip(
+                    student.module.named_parameters(), reference.module.parameters(), strict=True
+                ):
+                    torch.testing.assert_close(
+                        param.main_grad,
+                        ref.main_grad,
+                        atol=0.005,
+                        rtol=0.05,
+                        msg=lambda message, n=name: f"{n}: {message}",
+                    )
+                    if ".experts." in name:
+                        expert_norm += param.main_grad.abs().sum().item()
+                assert expert_norm > 0
+        assert seen.count("/head") == int(dp_rank == 0)
+        assert len([x for x in seen if x.startswith("/result/")]) == (2 if tp_rank == 0 else 0)
+        assert not hasattr(runtime, "lookahead")
+        record = get_collector().snapshot()
+        assert record["counters"].get("head_dp_received_bytes", 0) == dp_rank * teacher.nbytes // tp
+        assert record["counters"].get("hidden_prefetched_samples", 0) == (2 if tp_rank == 0 else 0)
+        assert record["ep_load"]["input"] == lengths
+        assert len(record["ep_load"]["routed"]) == 2
+        assert min(record["ep_load"]["routed"]) > 0
+        # A stale target or a mismatched checkpoint on only one peer must
+        # fail collectively, before launching any shard broadcasts.
+        runtime.shared_heads.clear()
+        if rank == world - 1:
+            data["opd_targets"][0]["version"] = "stale"
+        with pytest.raises(ValueError, match="Invalid EP teacher target"):
+            with ep_targets(args, student, data):
+                pytest.fail("unexpected forward")
+        data["opd_targets"][0]["version"] = "v1"
+        if rank == world - 1:
+            runtime.teacher_hashes["a", "v1"] = "b" * 64
+        with pytest.raises(ValueError, match="Inconsistent teacher head hashes"):
+            with ep_targets(args, student, data):
+                pytest.fail("unexpected forward")
+        runtime.client.close()
+    finally:
+        mpu.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_full_vocab_moe_ep_matches_materialized_logits(tmp_path, world):
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"Requires {world} CUDA GPUs")
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    mp.spawn(_ep_worker, args=("file://" + str(tmp_path / "ep"), world), nprocs=world, join=True)

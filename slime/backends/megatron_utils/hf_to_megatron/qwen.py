@@ -106,6 +106,11 @@ def _qwen_moe_layer_tensor(
     match = re.fullmatch(r"mlp\.experts\.linear_fc([12])\.(weight|bias)(\d+)", rest)
     if match:
         projection, kind, expert = match.groups()
+        # Transformers 5 can save experts stacked on the leading axis.
+        suffix = "gate_up_proj" if projection == "1" else "down_proj"
+        packed = f"{prefix}.mlp.experts.{suffix}"
+        if kind == "weight" and packed in reader:
+            return reader.get_tensor(packed)[int(expert)].contiguous()
         if projection == "1":
             return merge_gate_up(
                 reader.get_tensor(f"{prefix}.mlp.experts.{expert}.gate_proj.{kind}"),

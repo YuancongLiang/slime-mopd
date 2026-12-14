@@ -139,7 +139,7 @@ class Targets:
         self.heads[key] = head
         return head
 
-    def hidden(self, target, tokens, response_length):
+    def hidden(self, target, tokens, response_length, *, cancelled=None):
         collector = get_collector()
         info = self.info(target)
         if target["request_id"] != request_id(target["teacher_id"], target["version"], tokens, response_length):
@@ -149,6 +149,8 @@ class Targets:
         started = time.perf_counter()
         polls = 0
         while time.monotonic() < deadline:
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("MOPD hidden prefetch cancelled")
             with self.client.stream("GET", endpoint + "/result/" + target["request_id"]) as response:
                 polls += 1
                 if response.status_code == 200:
@@ -208,7 +210,9 @@ def _load_targets(runtime, batch, weight, group, rank):
     offsets, grouped, heads = 0, {}, {}
     signatures = []
     error = None
+    lookahead = getattr(runtime, "lookahead", None)
     try:
+        prefetched = iter(lookahead.consume(batch["opd_targets"])) if lookahead is not None else None
         for target, (tokens, mask), total, length in zip(
             batch["opd_targets"], inputs, batch["total_lengths"], batch["response_lengths"], strict=True
         ):
@@ -235,8 +239,11 @@ def _load_targets(runtime, batch, weight, group, rank):
             if name not in heads:
                 heads[name] = runtime.head(target, weight, rank)
             if rank == 0:
-                with collector.time("target_wait"):
-                    hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
+                if prefetched is None:
+                    with collector.time("target_wait"):
+                        hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
+                else:
+                    hidden = next(prefetched)
                 parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
         indices = [_cat(rows) for rows, _ in grouped.values()]
         counts = [len(index) for index in indices]
@@ -264,6 +271,10 @@ def _load_targets(runtime, batch, weight, group, rank):
     if size > 1 and packed.numel():
         with collector.time("hidden_tp_broadcast", gpu=weight.is_cuda):
             dist.broadcast(packed, src=mpu.get_tensor_model_parallel_src_rank(), group=group)
+    if lookahead is not None:
+        # The worker never enters CUDA, NCCL or model code. Do not overlap
+        # it with the current batch's accesses to the HTTP client or caches.
+        lookahead.advance()
     collector.add("masked_head_rows_skipped", sum(batch["response_lengths"]) - sum(counts))
     return list(zip(row_groups, packed.split(counts), heads.values(), strict=True))
 

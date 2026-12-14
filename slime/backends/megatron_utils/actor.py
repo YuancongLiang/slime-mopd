@@ -578,7 +578,12 @@ class MegatronTrainRayActor(TrainRayActor):
             capture_log_probs = self.args.save_debug_train_data is not None and "log_probs" not in rollout_data
             if capture_log_probs:
                 enable_log_prob_capture()
-            with timer("actor_train"):
+            target_context = nullcontext()
+            if self.args.loss_type == "full_vocab_opd" and self.args.expert_model_parallel_size > 1:
+                from slime.opd.expert_parallel import ep_targets
+
+                target_context = ep_targets(self.args, self.model[0], rollout_data)
+            with timer("actor_train"), target_context:
                 train(
                     rollout_id,
                     self.model,

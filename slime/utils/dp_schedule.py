@@ -197,6 +197,22 @@ def build_dp_schedule(
         else:
             rank_mbs_idx = [list(range(r, K, dp_size)) for r in range(dp_size)]
 
+        # MoE layers exchange tokens at every microbatch. Balancing only
+        # the sum over a step can pair a short bin with a long one every
+        # time. Align length quantiles within each rank's existing bins.
+        # This minimizes the sum of the per-wave maxima for any EP subset,
+        # preserving packing, rank ownership and optimizer step boundaries.
+        if (
+            getattr(args, "opd_objective", None) == "full_vocab_reverse_kl"
+            and getattr(args, "expert_model_parallel_size", 1) > 1
+            and dp_size > 1
+            and num_mbs_per_rank > 1
+            and getattr(args, "opd_resolved", {}).get("ep_align_microbatches", False)
+        ):
+            sizes = [sum(step_lengths[i] for i in bin_) for bin_ in step_mbs]
+            for rank_bins in rank_mbs_idx:
+                rank_bins.sort(key=sizes.__getitem__, reverse=True)
+
         # 4. Build per-rank partitions (global sample indices) and micro_batch_indices
         # (local indices into partitions[r]).
         for r in range(dp_size):

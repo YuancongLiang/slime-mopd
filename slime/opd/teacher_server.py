@@ -1,4 +1,4 @@
-"""Frozen, optimizer-free Megatron hidden server, one torchrun TP group per replica.
+"""Frozen, optimizer-free Megatron hidden server, one torchrun TP/EP mesh per replica.
 
 Launch with the model's normal Slime/Megatron arguments plus --debug-train-only.
 The HTTP thread owns metadata/CPU tensors; only the main thread enters CUDA/NCCL.
@@ -117,23 +117,41 @@ class TargetStore:
 
     def next_batch(self, token_budget):
         """Wait for one job, then pack already queued trajectories without a batching delay."""
-        batch, used = [], 0
+        return self.next_lanes(token_budget, 1)[0]
+
+    def next_lanes(self, token_budget, lanes, wait_ms=0, *, timeout=None):
+        """Each attention DP rank consumes a different packed sequence.
+
+        Keep FIFO admission. Give work to the least loaded lane, and let a
+        single oversized trajectory run alone on its lane. Never wait for a
+        full EP group: a learner may itself be waiting on the first result.
+        """
         with self.ready:
-            self.ready.wait_for(lambda: self.pending)
+            if not self.ready.wait_for(lambda: self.pending, timeout=timeout):
+                return None
+            if lanes > 1 and wait_ms > 0 and len(self.pending) < lanes:
+                self.ready.wait_for(lambda: len(self.pending) >= lanes, timeout=wait_ms / 1000)
+            batches = [[] for _ in range(lanes)]
+            used = [0] * lanes
             while self.pending:
                 key = next(iter(self.pending))
                 entry = self.entries[key]
                 length = len(entry["payload"]["tokens"])
-                # An oversized request that fits max_context runs on its own.
-                if batch and used + length > token_budget:
+                lane = min(range(lanes), key=used.__getitem__)
+                if used[lane] and used[lane] + length > token_budget:
                     break
                 del self.pending[key]
-                used += length
+                used[lane] += length
                 entry["state"] = "running"
                 entry["metrics"]["queue_s"] = time.monotonic() - entry["created"]
-                batch.append((key, entry["payload"]))
+                batches[lane].append((key, entry["payload"]))
+            if not any(used):
+                return None
             self.counters["prefill_batches"] += 1
-        return batch
+            self.counters["active_lanes"] += sum(bool(n) for n in used)
+            self.counters["total_lanes"] += lanes
+            self.counters["max_lane_tokens_sum"] += max(used)
+            return batches
 
     def finish(self, key, result=None, error=None, metrics=None):
         with self.lock:
@@ -255,7 +273,7 @@ def build_app(store, head):
     return app
 
 
-def _response_hidden(hidden, totals, lengths):
+def _prediction_rows(hidden, totals, lengths):
     """Select the prediction positions in each independent packed sequence."""
     import torch
 
@@ -266,7 +284,74 @@ def _response_hidden(hidden, totals, lengths):
         offset += total
         pieces.append(hidden[0, offset - length - 1 : offset - 1])
     selected = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-    return selected.to(device="cpu", dtype=torch.bfloat16).contiguous().split(lengths)
+    return selected.to(dtype=torch.bfloat16).contiguous()
+
+
+def _response_hidden(hidden, totals, lengths):
+    return _prediction_rows(hidden, totals, lengths).cpu().split(lengths)
+
+
+def _gather_lane_rows(rows, batches, group):
+    """Gather only response rows from TP leaders, without max-length padding.
+
+    All lanes participate, even if they have no requests. A one-row placeholder
+    keeps the first P2P operation collective on the entire leader DP group.
+    """
+    import torch.distributed as dist
+
+    if dist.get_world_size(group) == 1:
+        return rows
+    rank = dist.get_rank(group)
+    if rank == 0:
+        counts = [max(1, sum(job["response_length"] for _, job in lane)) for lane in batches]
+        packed = rows.new_empty(sum(counts), rows.shape[1])
+        parts = packed.split(counts)
+        parts[0].copy_(rows)
+        ops = [
+            dist.P2POp(dist.irecv, part, dist.get_global_rank(group, i), group) for i, part in enumerate(parts[1:], 1)
+        ]
+    else:
+        packed = None
+        ops = [dist.P2POp(dist.isend, rows, dist.get_global_rank(group, 0), group)]
+    for handle in dist.batch_isend_irecv(ops):
+        handle.wait()
+    # Empty lanes are always a suffix: next_lanes fills zero-load lanes first.
+    return packed[: sum(sum(job["response_length"] for _, job in lane) for lane in batches)] if rank == 0 else None
+
+
+def _dispatch(store, args, lane_ranks, control):
+    """Only send each TP group the inputs assigned to its DP lane."""
+    import torch.distributed as dist
+
+    batches, inputs = None, None
+    if args.rank == 0:
+        batches = store.next_lanes(
+            args.opd_server_batch_tokens,
+            args.data_parallel_size,
+            args.opd_server_batch_wait_ms,
+            timeout=60 if args.world_size > 1 else None,
+        )
+        if args.world_size == 1:
+            return batches, batches[0] if batches else None
+        inputs = [batches[lane] if batches else None for lane in lane_ranks]
+    outputs = [None]
+    dist.scatter_object_list(outputs, inputs, src=0, group=control)
+    return batches, outputs[0]
+
+
+def _assemble_head(local_head, mpu):
+    """The LM head is TP-sharded and DP-replicated, independent of expert placement."""
+    import torch.distributed as dist
+
+    if mpu.get_data_parallel_rank() != 0:
+        return None
+    group = mpu.get_tensor_model_parallel_group()
+    tp = dist.get_world_size(group)
+    if tp == 1:
+        return local_head
+    full_head = local_head.new_empty(tp * local_head.shape[0], local_head.shape[1]) if dist.get_rank() == 0 else None
+    dist.gather(local_head, list(full_head.chunk(tp)) if full_head is not None else None, dst=0, group=group)
+    return full_head
 
 
 def add_arguments(parser):
@@ -279,7 +364,13 @@ def add_arguments(parser):
         "--opd-server-batch-tokens",
         type=int,
         default=0,
-        help="Pack queued teacher requests up to this input token budget. Zero keeps one per forward.",
+        help="Input token budget per attention DP lane. Zero keeps one request per lane.",
+    )
+    parser.add_argument(
+        "--opd-server-batch-wait-ms",
+        type=int,
+        default=0,
+        help="Bounded wait to fill idle EP lanes, in milliseconds. Default: no delay.",
     )
     parser.add_argument("--opd-server-max-requests", type=int, default=1024)
     parser.add_argument("--opd-server-max-context", type=int, default=32768)
@@ -291,6 +382,7 @@ def main():
     import os
     import torch
     import torch.distributed as dist
+    from megatron.core import mpu
     from megatron.core.enums import ModelType
     from megatron.training.training import get_model
     from safetensors.torch import save
@@ -313,8 +405,28 @@ def main():
         or args.context_parallel_size != 1
     ):
         raise ValueError("Hidden server requires --debug-train-only, OPD disabled, PP=CP=1")
-    if args.expert_model_parallel_size != 1 or int(os.environ["WORLD_SIZE"]) != args.tensor_model_parallel_size:
-        raise ValueError("Launch one TP group per server replica: WORLD_SIZE=TP, EP=1")
+    world = int(os.environ["WORLD_SIZE"])
+    if (
+        world != args.world_size
+        or world % args.tensor_model_parallel_size
+        or world
+        % (args.expert_model_parallel_size * (args.expert_tensor_parallel_size or args.tensor_model_parallel_size))
+    ):
+        raise ValueError("Teacher WORLD_SIZE must match actor GPUs and be divisible by TP and EP * ETP")
+    if args.expert_model_parallel_size == 1 and world != args.tensor_model_parallel_size:
+        raise ValueError("A dense teacher replica requires WORLD_SIZE=TP")
+    if args.expert_model_parallel_size > 1 and not args.num_experts:
+        raise ValueError("Teacher EP requires a MoE model")
+    if args.expert_model_parallel_size > 1 and (
+        args.moe_expert_capacity_factor is not None
+        or getattr(args, "moe_expert_rank_capacity_factor", None) is not None
+        or args.moe_router_force_load_balancing
+    ):
+        # A result is cached by trajectory. Its routing must not depend on
+        # co-batched requests, including the placeholder for an idle lane.
+        raise ValueError("Teacher EP requires dropless MoE without forced router balancing")
+    if args.opd_server_batch_wait_ms < 0:
+        raise ValueError("--opd-server-batch-wait-ms must be nonnegative")
     if not args.bf16 or args.enable_mtp_training:
         raise ValueError("Hidden server requires BF16 and MTP disabled")
     if (
@@ -326,11 +438,15 @@ def main():
         raise ValueError("--opd-server-batch-tokens must be nonnegative")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
-    init_gloo_group()
+    control = init_gloo_group()
     args.rank, args.world_size = dist.get_rank(), dist.get_world_size()
     args.no_load_optim = args.no_load_rng = True
     args.finetune = True
     init(args)
+    lane_ranks = [None] * world
+    dist.all_gather_object(lane_ranks, mpu.get_data_parallel_rank(), group=control)
+    if mpu.get_data_parallel_world_size() != args.data_parallel_size:
+        raise ValueError("Teacher attention DP size does not match Megatron")
     models = get_model(get_model_provider_func(args, "actor"), ModelType.encoder_or_decoder, wrap_with_ddp=False)
     for model in models:
         model.requires_grad_(False)
@@ -342,16 +458,7 @@ def main():
         raise ValueError("Hidden server requires a bias-free head")
     local_head = head_weight(module).detach().contiguous()
     identity = model_identity(args.hf_checkpoint)
-    # Avoid allocating a second full vocabulary on rank 0 just for concatenation.
-    if args.world_size == 1:
-        full_head = local_head
-    else:
-        full_head = (
-            local_head.new_empty(local_head.shape[0] * args.world_size, local_head.shape[1])
-            if args.rank == 0
-            else None
-        )
-        dist.gather(local_head, list(full_head.chunk(args.world_size)) if args.rank == 0 else None, dst=0)
+    full_head = _assemble_head(local_head, mpu)
     store, handle = None, None
     if args.rank == 0:
         head = full_head[: identity["vocab_size"]].to(device="cpu", dtype=torch.bfloat16).contiguous()
@@ -359,6 +466,9 @@ def main():
         head_hash = hashlib.sha256(memoryview(head.view(torch.uint8).numpy())).hexdigest()
         info = identity | {
             "protocol": 1,
+            "tensor_parallel_size": args.tensor_model_parallel_size,
+            "expert_parallel_size": args.expert_model_parallel_size,
+            "data_parallel_size": args.data_parallel_size,
             "teacher_id": args.opd_server_id,
             "version": args.opd_server_version,
             "head_hash": head_hash,
@@ -372,16 +482,25 @@ def main():
         )
         handle = run_app_in_thread(build_app(store, head), host=args.opd_server_host, port=args.opd_server_port)
 
+    # The frozen server always intercepts output_layer.forward. Once the
+    # HTTP head is on CPU, untied projection shards have no GPU consumers.
+    del local_head
+    if not module.share_embeddings_and_output_weights:
+        module.output_layer.weight = None
+
     def hidden_forward(layer, input_, **kwargs):
         return gather_hidden(layer, input_), None
 
     try:
         while True:
-            request = [store.next_batch(args.opd_server_batch_tokens) if args.rank == 0 else None]
-            if args.world_size > 1:
-                dist.broadcast_object_list(request, src=0)
-            jobs = request[0]
+            batches, jobs = _dispatch(store, args, lane_ranks, control)
+            if jobs is None:  # Keep the CPU control group alive when the service is idle.
+                continue
             service_started = time.perf_counter()
+            if not jobs:
+                # All ranks must enter every MoE layer, including its all-to-all.
+                # A short isolated sequence avoids duplicating a real long request.
+                jobs = [(None, {"tokens": [0, 0], "response_length": 1})]
             totals = [len(payload["tokens"]) for _, payload in jobs]
             lengths = [payload["response_length"] for _, payload in jobs]
             tokens = torch.tensor(
@@ -411,14 +530,21 @@ def main():
             if args.rank == 0:
                 prefill_end.record()
                 copy_started = time.perf_counter()
-                responses = _response_hidden(hidden, totals, lengths)
+            if mpu.get_tensor_model_parallel_rank() == 0:
+                rows = _prediction_rows(hidden, totals, lengths)
+                packed = _gather_lane_rows(rows, batches, mpu.get_data_parallel_group())
+                del rows
+            if args.rank == 0:
+                all_jobs = [job for lane in batches for job in lane]
+                responses = packed.cpu().split([job["response_length"] for _, job in all_jobs])
+                del packed
                 # Report the latency experienced by each job; prefill is shared.
                 metrics = {
                     "prefill_s": prefill_start.elapsed_time(prefill_end) / 1000,
                     "d2h_wait_s": time.perf_counter() - copy_started,
                     "rank0_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                 }
-                for (key, _), response in zip(jobs, responses, strict=True):
+                for (key, _), response in zip(all_jobs, responses, strict=True):
                     serialize_started = time.perf_counter()
                     result = save({"hidden": response})
                     metrics["serialize_s"] = time.perf_counter() - serialize_started

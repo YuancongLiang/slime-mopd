@@ -18,6 +18,7 @@ class Collector:
         self.counters = {}
         self.observations = defaultdict(list)
         self.events = []
+        self.ep_load = None
 
     def start(self, args, batch_id):
         self.__init__()
@@ -70,6 +71,7 @@ class Collector:
         return {
             "counters": {k: float(v) for k, v in self.counters.items()},
             "observations": dict(self.observations),
+            "ep_load": self.ep_load,
         }
 
 
@@ -80,18 +82,39 @@ def get_collector():
     return _COLLECTOR
 
 
+def _ep_balance(records):
+    """Compare peer loads within each EP group at the same invocation."""
+    groups = defaultdict(list)
+    for record in records:
+        if load := record.get("ep_load"):
+            groups[load["group"]].append(load)
+    result = {}
+    for field in ("input", "routed"):
+        actual = capacity = 0
+        for peers in groups.values():
+            rows = [peer[field] for peer in peers]
+            if len(rows) != peers[0]["size"] or len(set(map(len, rows))) != 1:
+                continue
+            for wave in zip(*rows, strict=True):
+                actual += sum(wave)
+                capacity += max(wave) * len(wave)
+        if capacity:
+            result[f"ep_{field}_balance"] = actual / capacity
+    return result
+
+
 def aggregate(records):
     """Business counts use TP/CP leaders; physical downloads include every shard."""
     counters, observations = defaultdict(list), defaultdict(list)
     for record in records:
         for key, value in record["counters"].items():
-            physical = key.startswith(("head_cache_", "head_download_"))
+            physical = key.startswith(("head_cache_", "head_download_", "head_dp_"))
             if record["leader"] or physical or key.endswith(("_s", "_gib")):
                 counters[key].append(value)
         for key, values in record["observations"].items():
             if record["leader"] or key.startswith("head_"):
                 observations[key].extend(values)
-    result = {}
+    result = _ep_balance(records)
     for key, values in counters.items():
         result[key] = (
             max(values) if key.endswith(("_s", "_gib")) or key in {"updates", "skipped_updates"} else sum(values)
@@ -254,6 +277,11 @@ class PipelineMetrics:
                 "opd/benchmark_id": getattr(self.args, "opd_benchmark_id", None),
                 "opd/gpu": learner.get("gpu"),
                 "opd/replay": bool(self.args.load_debug_rollout_data),
+                "opd/ep_options": {
+                    k: config[k]
+                    for k in ("ep_align_microbatches", "ep_prefetch_hidden", "ep_share_heads")
+                    if k in config
+                },
                 "opd/conditions": {
                     "gpu": learner.get("gpu"),
                     "student_checkpoint": self.args.load,
@@ -272,6 +300,14 @@ class PipelineMetrics:
                         "pipeline_model_parallel_size",
                         "context_parallel_size",
                         "expert_model_parallel_size",
+                        "expert_tensor_parallel_size",
+                        "moe_token_dispatcher_type",
+                        "moe_flex_dispatcher_backend",
+                        "moe_permute_fusion",
+                        "optimizer_cpu_offload",
+                        "sglang_ep_size",
+                        "moe_shared_expert_overlap",
+                        "recompute_modules",
                         "actor_num_nodes",
                         "actor_num_gpus_per_node",
                         "rollout_num_gpus",

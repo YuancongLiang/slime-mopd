@@ -17,14 +17,30 @@ NUM_GPUS = 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("tp", [1, 2])
-def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
-    if torch.cuda.device_count() < tp:
+@pytest.mark.parametrize(("tp", "ep"), [(1, 1), (2, 1), (1, 2), (2, 2), (2, 4)])
+def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp, ep):
+    world = max(tp, ep)
+    dp = world // tp
+    if torch.cuda.device_count() < world:
         pytest.skip("Not enough CUDA GPUs")
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-    config = LlamaConfig(
+    config_cls, model_cls, options = LlamaConfig, LlamaForCausalLM, {}
+    if ep > 1:
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        config_cls, model_cls = Qwen3MoeConfig, Qwen3MoeForCausalLM
+        options = dict(
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            norm_topk_prob=True,
+            head_dim=16,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        )
+    config = config_cls(
+        **options,
         vocab_size=128,
         hidden_size=64,
         intermediate_size=128,
@@ -36,7 +52,7 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
         tie_word_embeddings=False,
     )
     torch.manual_seed(15)
-    reference = LlamaForCausalLM(config).to(dtype=torch.bfloat16)
+    reference = model_cls(config).to(dtype=torch.bfloat16)
     reference.save_pretrained(tmp_path)
     tokenizer = Tokenizer(models.WordLevel({f"t{i}": i for i in range(128)}, unk_token="t0"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -51,14 +67,14 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
         "-m",
         "torch.distributed.run",
         "--standalone",
-        f"--nproc-per-node={tp}",
+        f"--nproc-per-node={world}",
         "-m",
         "slime.opd.teacher_server",
         "--debug-train-only",
         "--actor-num-nodes",
         "1",
         "--actor-num-gpus-per-node",
-        str(tp),
+        str(world),
         "--tensor-model-parallel-size",
         str(tp),
         "--num-layers",
@@ -92,9 +108,9 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
         "--load",
         str(tmp_path),
         "--global-batch-size",
-        "1",
+        str(dp),
         "--rollout-batch-size",
-        "1",
+        str(dp),
         "--micro-batch-size",
         "1",
         "--num-rollout",
@@ -110,9 +126,38 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
         "v1",
         "--opd-server-batch-tokens",
         "16",
+        "--opd-server-host",
+        "127.0.0.1",
         "--opd-server-port",
         str(port),
     ]
+    if ep > 1:
+        command.extend(
+            [
+                "--expert-model-parallel-size",
+                str(ep),
+                "--expert-tensor-parallel-size",
+                "1",
+                "--num-experts",
+                "4",
+                "--moe-ffn-hidden-size",
+                "64",
+                "--moe-router-topk",
+                "2",
+                "--moe-router-dtype",
+                "fp32",
+                "--moe-token-dispatcher-type",
+                "alltoall",
+                "--moe-grouped-gemm",
+                "--qk-layernorm",
+                "--moe-aux-loss-coeff",
+                "0",
+                "--opd-server-batch-wait-ms",
+                "200",
+            ]
+        )
+        if tp > 1:
+            command.append("--sequence-parallel")
     log_path = tmp_path / "server.log"
     with log_path.open("w") as log:
         process = subprocess.Popen(
@@ -143,35 +188,47 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
                     pass
                 time.sleep(0.5)
             assert info.json()["hidden_size"] == 64
-            tokens, response_length = [4, 5, 6, 7, 8], 3
-            key = request_id("teacher", "v1", tokens, response_length)
-            payload = {
-                "teacher_id": "teacher",
-                "version": "v1",
-                "request_id": key,
-                "tokens": tokens,
-                "response_length": response_length,
-            }
-            assert client.post(url + "/submit", json=payload).status_code == 202
-            deadline = time.monotonic() + 60
-            while True:
-                if process.poll() is not None or time.monotonic() > deadline:
-                    pytest.fail("Teacher prefill failed:\n" + log_path.read_text()[-16000:])
-                with client.stream("GET", url + "/result/" + key) as result:
-                    if result.status_code == 200:
-                        hidden = read_tensor_response(result, "hidden", (3, 64), 65536)
-                        break
-                    assert result.status_code == 202
-                time.sleep(0.1)
+            assert info.json()["expert_parallel_size"] == ep
+            assert info.json()["data_parallel_size"] == dp
+
+            def submit(tokens, n):
+                key = request_id("teacher", "v1", tokens, n)
+                payload = dict(teacher_id="teacher", version="v1", request_id=key, tokens=tokens, response_length=n)
+                assert client.post(url + "/submit", json=payload).status_code == 202
+                return key, tokens, n
+
+            def fetch(key, tokens, n):
+                deadline = time.monotonic() + 60
+                while True:
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        pytest.fail("Teacher prefill failed:\n" + log_path.read_text()[-16000:])
+                    with client.stream("GET", url + "/result/" + key) as result:
+                        if result.status_code == 200:
+                            return read_tensor_response(result, "hidden", (n, 64), 65536)
+                        assert result.status_code == 202
+                    time.sleep(0.1)
+
+            first = submit([4, 5, 6, 7, 8], 3)
+            requests = [first]
+            if dp > 1:
+                requests.append(submit([12, 3, 6, 11, 2, 1, 9], 2))
+            results = [fetch(*job) for job in requests]
+            if dp > 1:
+                # An incomplete wave must still enter the EP collectives.
+                requests.append(submit([6, 10, 2, 3], 1))
+                results.append(fetch(*requests[-1]))
+                counters = client.get(url + "/loads").json()["counters"]
+                assert (counters["active_lanes"], counters["total_lanes"]) == (3, 4)
             with client.stream("GET", url + "/head", params={"start": 0, "count": 128}) as result:
                 head = read_tensor_response(result, "head", (128, 64), 65536)
             with client.stream("GET", url + "/head", params={"start": 64, "count": 64}) as result:
                 torch.testing.assert_close(read_tensor_response(result, "head", (64, 64), 65536), head[64:])
             reference.cuda().eval()
-            with torch.inference_mode():
-                expected = reference(torch.tensor([tokens], device="cuda")).logits[0, 1:4].float()
-                actual = (hidden.cuda() @ head.cuda().t()).float()
-            torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.03)
+            for (_, tokens, n), hidden in zip(requests, results, strict=True):
+                with torch.inference_mode():
+                    expected = reference(torch.tensor([tokens], device="cuda")).logits[0, -n - 1 : -1].float()
+                    actual = (hidden.cuda() @ head.cuda().t()).float()
+                torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.03)
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)

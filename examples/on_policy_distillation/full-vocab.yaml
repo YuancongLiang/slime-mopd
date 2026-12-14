@@ -10,6 +10,10 @@ opd:
   max_context_tokens: 32768
   timeout_seconds: 1800
   prefetch_rollouts: false
+  # MoE learners with EP > 1. See docs/zh/advanced/mopd-ep.md.
+  ep_share_heads: true
+  ep_align_microbatches: false
+  ep_prefetch_hidden: false
   max_policy_lag_optimizer_steps: 1
   teachers:
     math_rl:

@@ -16,6 +16,11 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/local-flash-attn.sh"
 source "$MODEL_PRESET"
 source "$(dirname -- "${BASH_SOURCE[0]}")/wandb-env.sh" "$(basename -- "$MODEL_PRESET" .sh)-full-vocab"
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/parallelism.sh"
+opd_parallel_args "${LEARNER_TP:-1}" "${LEARNER_EP:-1}" "${LEARNER_ETP:-1}" \
+  "$(( ${LEARNER_NODES:-1} * ${LEARNER_GPUS_PER_NODE:-8} ))"
+opd_recompute_args
+
 exec python train_mopd.py \
   "${MODEL_ARGS[@]}" \
   --hf-checkpoint "$HF_CHECKPOINT" --load "$STUDENT_CHECKPOINT" --save "$SAVE_DIR" \
@@ -23,8 +28,8 @@ exec python train_mopd.py \
   --use-opd --opd-objective full_vocab_reverse_kl --opd-config "$OPD_CONFIG" \
   --actor-num-nodes "${LEARNER_NODES:-1}" --actor-num-gpus-per-node "${LEARNER_GPUS_PER_NODE:-8}" \
   --rollout-num-gpus "${ROLLOUT_GPUS:-8}" --rollout-num-gpus-per-engine "${ROLLOUT_TP:-1}" \
-  --tensor-model-parallel-size "${LEARNER_TP:-1}" --expert-model-parallel-size "${LEARNER_EP:-1}" \
-  --expert-tensor-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
+  --sglang-ep-size "${ROLLOUT_EP:-1}" \
+  "${OPD_PARALLEL_ARGS[@]}" \
   --prompt-data "$PROMPT_DATA" --input-key prompt --metadata-key metadata \
   --rollout-shuffle --apply-chat-template \
   --rollout-batch-size "${GLOBAL_BATCH:-128}" --global-batch-size "${GLOBAL_BATCH:-128}" \
@@ -33,7 +38,7 @@ exec python train_mopd.py \
   --rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1 \
   --use-dynamic-batch-size --max-tokens-per-gpu "${PACKED_TOKENS:-8192}" \
   --bf16 --micro-batch-size 1 --seq-length 32768 --max-position-embeddings 32768 \
-  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+  "${OPD_RECOMPUTE_ARGS[@]}" \
   --optimizer adam --lr "${LEARNING_RATE:-1e-6}" --lr-decay-style constant \
   --kl-coef 0 --entropy-coef 0 --attention-dropout 0 --hidden-dropout 0 \
   "${SLIME_FA2_TRAIN_ARGS[@]}" --accumulate-allreduce-grads-in-fp32 --attention-backend flash --qwen-gdn-backend fla \

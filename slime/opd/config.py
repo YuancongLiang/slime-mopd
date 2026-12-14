@@ -46,6 +46,9 @@ def load_config(path):
         "max_context_tokens": 32768,
         "prefetch_rollouts": False,
         "sync_policy_binding": False,
+        "ep_share_heads": True,
+        "ep_prefetch_hidden": False,
+        "ep_align_microbatches": False,
         "max_policy_lag_optimizer_steps": 1,
     }
     _keys(cfg, {*defaults, "teachers", "domains", "placement"}, "opd")
@@ -55,6 +58,9 @@ def load_config(path):
     for key in ("chunk_tokens", "head_cache_bytes", "max_context_tokens"):
         _positive(cfg[key], key, integer=True)
     _positive(cfg["max_policy_lag_optimizer_steps"], "max_policy_lag_optimizer_steps", integer=True, zero=True)
+    for key in ("ep_share_heads", "ep_prefetch_hidden", "ep_align_microbatches"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
     if type(cfg["prefetch_rollouts"]) is not bool:
         raise ValueError("prefetch_rollouts must be a boolean")
     if type(cfg["sync_policy_binding"]) is not bool:

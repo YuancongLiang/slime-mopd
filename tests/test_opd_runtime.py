@@ -445,3 +445,104 @@ def test_bound_rollout_rechecks_serving_topology_and_expires(monkeypatch):
         run_bound_batch(manager, 2, "9")
     assert not any(binding.active for binding in captured)
     assert not hasattr(args, "_opd_sync_policy_binding")
+
+
+def test_ep_lanes_pack_independently_and_return_an_idle_suffix():
+    store, payload = store_and_payload()
+    store.max_requests = 8
+
+    def submit(n):
+        tokens = list(range(n))
+        return store.submit(payload | {"tokens": tokens, "request_id": request_id("a", "v1", tokens, 2)})
+
+    def keys(budget):
+        return [[key for key, _ in batch] for batch in store.next_lanes(budget, 2)]
+
+    a, b, c, d, e, f, g = (submit(n) for n in (6, 4, 5, 3, 11, 8, 7))
+    assert keys(9) == [[a, d], [b, c]]
+    assert keys(9) == [[e], [f]]
+    assert keys(0) == [[g], []]
+    assert store.next_lanes(0, 2, timeout=0) is None
+    counters = store.stats()["counters"]
+    assert counters["active_lanes"] == 5 and counters["total_lanes"] == 6
+    assert counters["max_lane_tokens_sum"] == 27
+
+
+@pytest.mark.parametrize(
+    "key,default", [("ep_share_heads", True), ("ep_align_microbatches", False), ("ep_prefetch_hidden", False)]
+)
+def test_ep_options_are_performance_only(tmp_path, key, default):
+    path, config = config_file(tmp_path)
+    original = load_config(path)
+    assert original[key] is default
+    config["opd"][key] = not default
+    path.write_text(yaml.safe_dump(config))
+    assert load_config(path)["sampling_fingerprint"] == original["sampling_fingerprint"]
+    config["opd"][key] = "false"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match=key):
+        load_config(path)
+
+
+def test_ep_sharing_falls_back_to_lru_if_registry_exceeds_budget():
+    from slime.opd.expert_parallel import share_frozen_heads
+
+    runtime = Namespace(cfg={"teachers": {"a": {}, "b": {}}, "head_cache_bytes": 63})
+    # No distributed process group or target fetch is needed for the fallback.
+    share_frozen_heads(runtime, [{}], torch.empty(4, 4, dtype=torch.bfloat16), 0, None, None)
+    assert not hasattr(runtime, "shared_heads")
+
+
+def test_ep_lookahead_checks_order_and_cancels_pending_waits():
+    from threading import Event
+
+    from slime.opd.expert_parallel import HiddenLookahead
+
+    waiting = Event()
+
+    def hidden(target, tokens, length, *, cancelled):
+        if tokens[0] == 1:
+            waiting.set()
+            assert cancelled.wait(timeout=5)
+        return torch.zeros(length, 3)
+
+    targets = [{"request_id": "a"}, {"request_id": "b"}]
+    data = dict(
+        micro_batch_indices=[[0], [1]],
+        opd_targets=targets,
+        response_lengths=[1, 1],
+        _opd_cpu_inputs=[(torch.tensor([0, 1]), None), (torch.tensor([1, 2]), None)],
+    )
+    loader = HiddenLookahead(Namespace(hidden=hidden), data)
+    try:
+        loader.advance()
+        with pytest.raises(ValueError, match="order"):
+            loader.consume(targets[1:])
+        loader.advance()
+        assert waiting.wait(timeout=5)
+    finally:
+        loader.close()
+    assert loader.future.result()[0][0] == "b"
+
+
+def test_mopd_mesh_and_recompute_launcher_options():
+    import subprocess
+    from pathlib import Path
+
+    helper = Path(__file__).resolve().parents[1] / "examples/on_policy_distillation/parallelism.sh"
+    script = """
+        set -eu
+        source "$1"
+        MOPD_DISPATCHER=deepep opd_parallel_args 2 8 1 8
+        MOPD_RECOMPUTE=selective opd_recompute_args
+        echo "${OPD_PARALLEL_ARGS[@]}" "${OPD_RECOMPUTE_ARGS[@]}"
+        if opd_parallel_args 2 8 2 8 || opd_parallel_args 3 8 1 8; then exit 1; fi
+        if MOPD_DISPATCHER=deepep opd_parallel_args 1 1 1 1; then exit 1; fi
+        if MOPD_RECOMPUTE=bad opd_recompute_args; then exit 1; fi
+    """
+    args = subprocess.check_output(["bash", "-c", script, "bash", str(helper)], text=True).split()
+    assert "--sequence-parallel" in args
+    assert args[args.index("--expert-model-parallel-size") + 1] == "8"
+    assert args[args.index("--moe-flex-dispatcher-backend") + 1] == "deepep"
+    assert args[args.index("--recompute-modules") + 1] == "moe_act"
+    assert "--recompute-method" not in args

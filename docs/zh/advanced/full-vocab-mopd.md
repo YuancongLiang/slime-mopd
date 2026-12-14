@@ -1,11 +1,11 @@
 # 全词表 MOPD：实现与运行
 
-0.4 迁移细节、A100 环境和分块实测见[迁移与性能验证](mopd-0.4.md)。早期设计文档中的嵌套 YAML 仍是方案示意；实际配置参见 [full-vocab.yaml](../../../examples/on_policy_distillation/full-vocab.yaml)。
+0.4 迁移细节、A100 环境和分块实测见[迁移与性能验证](mopd-0.4.md)。MoE 多卡配置见[专家并行与调优](mopd-ep.md)。早期设计文档中的嵌套 YAML 仍是方案示意；实际配置参见 [full-vocab.yaml](../../../examples/on_policy_distillation/full-vocab.yaml)。
 
 ## 实现范围
 
 - `train_mopd.py`：独立 rollout、learner、外部 teacher 三池，可选单批 rollout 预取。checkpoint 批次不预取下一批，避免保存超前的采样 cursor。
-- `slime.opd.teacher_server`：每个冻结 teacher 副本一个独立 `torchrun` TP group。使用 Megatron 主干，不创建 optimizer/DDP、不执行 LM head，返回最终 norm 后的 response 预测位置 hidden。
+- `slime.opd.teacher_server`：每个冻结 teacher 副本使用独立的 `torchrun` TP/EP 进程组。使用 Megatron 主干，不创建 optimizer/DDP、不执行 LM head，返回最终 norm 后的 response 预测位置 hidden。
 - `slime.opd.linear_kl`：自定义 autograd 覆盖两端 head 和 `KL(student || teacher)`，按 token chunk 重算，teacher 不求梯度。
 - `slime.opd.tilelang_kl`：SM80+ FP32 行统计与 dZ kernel，显式输出 buffer。动态行数避免为每种尾块长度重新编译；GEMM 使用 PyTorch/cuBLAS，TP 使用 NCCL。
 - 领域加权抽样、teacher 多副本、head 缓存、二进制 hidden、版本/shape/tokenizer 校验、策略滞后与恢复状态。
@@ -25,7 +25,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 
 主布局：两个互通 IB 的节点分别放 8 卡 learner 和 8 卡 rollout；两个 TCP 节点运行 teacher 服务。teacher 不需要加入训练 Ray 集群，也不共享 learner WORLD。若 teacher 节点加入 Ray，不要重复分配已被独立 teacher 占用的 GPU。
 
-YAML 可选 `placement.learner_nodes` / `rollout_nodes` 使用实际 Ray 节点 IP，限制两个资源池放置；每个选中节点分配相同 GPU 数。不配置时沿用 Slime 原资源分配方法。teacher 的节点、GPU mask 和 TP 由独立服务启动命令决定。
+YAML 可选 `placement.learner_nodes` / `rollout_nodes` 使用实际 Ray 节点 IP，限制两个资源池放置；每个选中节点分配相同 GPU 数。不配置时沿用 Slime 原资源分配方法。teacher 的节点、GPU mask、TP 和 EP 由独立服务启动命令决定。
 
 ## 启动 Teacher
 
