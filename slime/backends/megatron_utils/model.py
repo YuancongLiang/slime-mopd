@@ -624,6 +624,7 @@ def train_one_step(
                     "opd_reverse_kl",
                     "opd_domains",
                     "opd_targets",
+                    "_opd_cpu_inputs",
                     "weight_versions",
                     "rollout_mask_sums",
                     # Only present when dumping train debug data; lets the loss

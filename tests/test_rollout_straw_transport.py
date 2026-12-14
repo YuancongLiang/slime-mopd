@@ -518,6 +518,9 @@ def test_train_partitions_preserve_top_p_and_multimodal(args, monkeypatch, trans
         dict(
             tokens=[[10, 11], [20, 21, 22]],
             rollout_ids=[0, 1],
+            opd_targets=[{"teacher_id": "a"}, {"teacher_id": "b"}],
+            opd_domains=["math", "code"],
+            weight_versions=[["4"], ["5"]],
             response_lengths=[1, 2],
             loss_masks=[[1], [0, 1]],
             rollout_top_p_token_ids=[[11], [21, 22]],
@@ -531,6 +534,9 @@ def test_train_partitions_preserve_top_p_and_multimodal(args, monkeypatch, trans
     )
     assert len(sent) == 2
     batch = process_rollout_data(refs, 0, 2)
+    assert batch["opd_targets"] == [{"teacher_id": "b"}]
+    assert batch["opd_domains"] == ["code"]
+    assert batch["weight_versions"] == [["5"]]
     assert batch["tokens"][0].tolist() == [20, 21, 22]
     assert batch["loss_masks"][0].tolist() == [0, 1]
     assert batch["total_lengths"] == [3]

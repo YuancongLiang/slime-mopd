@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import statistics
 import tempfile
 
 import torch
@@ -25,22 +26,26 @@ def sampled_policy_loss(logits, labels, old_log_probs, teacher_log_probs, *, chu
     return losses, entropy
 
 
-def _measure(run, iterations):
+def _measure(run, iterations, rounds):
     run()
     run()
     torch.cuda.synchronize()
     baseline = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iterations):
-        value = run()
-    end.record()
-    torch.cuda.synchronize()
-    ms = start.elapsed_time(end) / iterations
+    times = []
+    for _ in range(rounds):
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(iterations):
+            value = run()
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end) / iterations)
+    ms = statistics.median(times)
     peak = torch.cuda.max_memory_allocated()
     return {
         "forward_backward_ms": ms,
+        "rounds_ms": times,
         "peak_allocated_gib": peak / 1024**3,
         "incremental_peak_gib": (peak - baseline) / 1024**3,
         "mean_objective": value.float().mean().item(),
@@ -55,12 +60,13 @@ def main():
     parser.add_argument("--chunk-tokens", type=int, default=256)
     parser.add_argument("--backend", choices=["torch", "tilelang"], default="tilelang")
     parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=1, help="Report the median over this many timed rounds")
     parser.add_argument(
         "--objective", choices=["full_vocab_reverse_kl", "sampled", "both"], default="full_vocab_reverse_kl"
     )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    if min(args.rows, args.hidden_size, args.vocab_size, args.chunk_tokens, args.iterations) <= 0:
+    if min(args.rows, args.hidden_size, args.vocab_size, args.chunk_tokens, args.iterations, args.rounds) <= 0:
         parser.error("All dimensions and iteration counts must be positive")
     rank, world = int(os.getenv("LOCAL_RANK", "0")), int(os.getenv("WORLD_SIZE", "1"))
     if args.objective != "full_vocab_reverse_kl" and world != 1:
@@ -118,7 +124,7 @@ def main():
                 value.mean().backward()
                 return value
 
-            measured["sampled"] = _measure(run_sampled, args.iterations)
+            measured["sampled"] = _measure(run_sampled, args.iterations, args.rounds)
             result["sampled_reverse_kl_estimate"] = (old_log_probs - teacher_log_probs).mean().item()
             del labels, old_log_probs, teacher_log_probs
             reset_grad()
@@ -144,7 +150,12 @@ def main():
             return value
 
         if args.objective != "sampled":
-            measured["full_vocab_reverse_kl"] = _measure(run_full, args.iterations)
+            measured["full_vocab_reverse_kl"] = _measure(run_full, args.iterations, args.rounds)
+            # The warmup already allocated the persistent vocabulary scratch,
+            # so incremental_peak_gib alone cannot show its cost.
+            measured["full_vocab_reverse_kl"]["workspace_mib"] = (
+                sum(tensor.nbytes for buffers in workspace.buffers.values() for tensor in buffers.values()) / 1024**2
+            )
         for value in measured.values():
             value["response_tokens_per_second"] = args.rows / (value["forward_backward_ms"] / 1000)
         if args.objective == "both":

@@ -45,6 +45,8 @@ class DomainSampler:
 
     def rewind(self, offset):
         """Rebuild a Straw cursor without writing the entire dataset permutation per refill."""
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid MOPD cursor offset")
         self.rng.seed(self.seed)
         for domain, indices in self.indices.items():
             self.cursors[domain] = 0

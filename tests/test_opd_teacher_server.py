@@ -108,6 +108,8 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
         "teacher",
         "--opd-server-version",
         "v1",
+        "--opd-server-batch-tokens",
+        "16",
         "--opd-server-port",
         str(port),
     ]
@@ -163,6 +165,8 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp):
                 time.sleep(0.1)
             with client.stream("GET", url + "/head", params={"start": 0, "count": 128}) as result:
                 head = read_tensor_response(result, "head", (128, 64), 65536)
+            with client.stream("GET", url + "/head", params={"start": 64, "count": 64}) as result:
+                torch.testing.assert_close(read_tensor_response(result, "head", (64, 64), 65536), head[64:])
             reference.cuda().eval()
             with torch.inference_mode():
                 expected = reference(torch.tensor([tokens], device="cuda")).logits[0, 1:4].float()

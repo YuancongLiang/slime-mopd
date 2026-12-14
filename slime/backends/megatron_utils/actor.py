@@ -245,6 +245,10 @@ class MegatronTrainRayActor(TrainRayActor):
         # TODO: this is ugly, move to somewhere else?
         # move tokens to GPU in advance
         device = accelerator.current_device()
+        if "opd_targets" in rollout_data and self.rollout_data_postprocess is None:
+            # Keep CPU views for request verification and row selection. Custom
+            # postprocessors can change masks/tokens, so use their final values.
+            rollout_data["_opd_cpu_inputs"] = list(zip(rollout_data["tokens"], rollout_data["loss_masks"], strict=True))
         rollout_data["tokens"] = [
             t.to(device=device, dtype=torch.long, non_blocking=True) for t in rollout_data["tokens"]
         ]
@@ -595,6 +599,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.prof.step(rollout_id=rollout_id)
 
+        rollout_data.pop("_opd_cpu_inputs", None)
         train_data_utils.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 
         if self.args.use_routing_replay:

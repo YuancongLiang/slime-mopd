@@ -30,7 +30,12 @@ def test_teacher_architecture_pin_keeps_token_and_shape_checks():
     verify_info(info, "teacher", teacher, student)
     with pytest.raises(ValueError, match="model_hash mismatch"):
         verify_info(info, "teacher", {"version": "v1"}, student)
-    for key, value in {"model_hash": "e" * 64, "tokenizer_hash": "f" * 64, "hidden_size": 4096, "vocab_size": 128}.items():
+    for key, value in {
+        "model_hash": "e" * 64,
+        "tokenizer_hash": "f" * 64,
+        "hidden_size": 4096,
+        "vocab_size": 128,
+    }.items():
         with pytest.raises(ValueError, match=f"{key} mismatch"):
             verify_info(info | {key: value}, "teacher", teacher, student)
 
@@ -279,3 +284,164 @@ def test_policy_clock_checkpoint_roundtrip(tmp_path):
     assert state["optimizer_steps"] == 25 and state["version_steps"] == {"5": 24}
     assert state["teacher_heads"] == heads
     assert not (tmp_path / "rollout" / "opd_state_9.json.tmp").exists()
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_sampler_compact_cursor_rewind(tmp_path, shuffle):
+    cfg = load_config(config_file(tmp_path)[0])
+    samples = [Namespace(metadata={"domain": d}) for d in ("math", "math", "code", "code", "code")]
+    sampler = DomainSampler(samples, cfg, 728, shuffle=shuffle)
+    identity = sampler.cursor_identity
+    sampler.draw(5123)
+    expected = sampler.draw(50)
+    sampler.rewind(5123)
+    assert sampler.cursor_identity == identity
+    assert sampler.draw(50) == expected
+    assert DomainSampler(samples, cfg, 729, shuffle=shuffle).cursor_identity != identity
+    with pytest.raises(ValueError, match="cursor offset"):
+        sampler.rewind(-1)
+
+
+def test_target_store_batched_fifo_and_release():
+    store, payload = store_and_payload()
+    store.max_requests = 8
+
+    def submit(length):
+        tokens = list(range(length))
+        return store.submit(payload | {"tokens": tokens, "request_id": request_id("a", "v1", tokens, 2)})
+
+    a, b, c, d = (submit(n) for n in [4, 6, 5, 7])
+    store.release(b)
+    assert b == submit(6)
+    assert [key for key, _ in store.next_batch(9)] == [a, c]
+    assert [key for key, _ in store.next_batch(3)] == [d]
+    assert store.next()[0] == b
+    assert store.stats()["counters"]["prefill_batches"] == 3
+    assert store.stats()["running"] == 4
+    for key in [a, b, c, d]:
+        store.finish(key, b"done")
+        store.release(key)
+    assert store.reserved == 0
+
+
+@pytest.mark.parametrize("state", ["ready", "queued", "running", "requested"])
+def test_teacher_backpressure_prioritizes_the_current_learner(state):
+    store, payload = store_and_payload()
+    key = store.submit(payload)
+    other = payload | {"tokens": [1, 2, 3, 6], "learner_request": True}
+    other["request_id"] = request_id("a", "v1", other["tokens"], 2)
+    if state in ("ready", "running"):
+        store.next()
+    if state == "ready":
+        store.finish(key, b"data")
+    if state == "requested":
+        store.get(key, demand=True)
+    if state in ("running", "requested"):
+        with pytest.raises(CapacityError):
+            store.submit(other)
+        assert store.get(key) is not None
+    else:
+        store.submit(other)
+        assert store.get(key) is None
+        assert store.stats()["counters"]["speculative_evictions"] == 1
+        assert store.next()[0] == other["request_id"]
+        assert store.reserved <= store.max_bytes
+
+
+def test_mixed_rollout_builder_keeps_targets_and_trajectory_denominator():
+    from slime.data.batch_builder import BatchBuilder
+    from slime.observability.rollout_data_utils import flatten_rollout_samples
+    from slime.utils.types import Sample
+
+    args = Namespace(
+        use_opd=True,
+        opd_objective="full_vocab_reverse_kl",
+        opd_resolved={"domain_key": "domain"},
+        custom_reward_post_process_path=None,
+        custom_convert_samples_to_train_data_path=None,
+        advantage_estimator="grpo",
+        rewards_normalization=False,
+        reward_key=None,
+    )
+    builder = BatchBuilder(args)
+
+    def sample(index, rollout_id, domain):
+        return Sample(
+            index=index,
+            rollout_id=rollout_id,
+            tokens=[1, 2, 3],
+            response_length=2,
+            reward=0.0,
+            loss_mask=[1, int(index != 1)],
+            metadata={"domain": domain},
+            weight_versions=["42"],
+            opd_target={"teacher_id": domain, "request_id": str(index)},
+        )
+
+    samples = flatten_rollout_samples([[sample(0, 0, "math"), [sample(1, 1, "code"), sample(2, 1, "code")]]])
+    data = builder.convert(samples)
+    assert data["rollout_mask_sums"] == [2, 3, 3]
+    assert data["opd_domains"] == ["math", "code", "code"]
+    assert [t["request_id"] for t in data["opd_targets"]] == ["0", "1", "2"]
+    assert data["weight_versions"] == [["42"]] * 3
+    samples[1].opd_target = None
+    with pytest.raises(ValueError, match="without teacher targets"):
+        builder.convert(samples)
+
+
+def test_prefetched_batch_completion_uses_original_straw_id(monkeypatch):
+    from slime.data import batch_builder
+
+    completed = []
+    controller = Namespace(finish_batch=Namespace(remote=completed.append))
+    args = Namespace(
+        opd_resolved={"prefetch_rollouts": True},
+        custom_reward_post_process_path=None,
+        custom_convert_samples_to_train_data_path=None,
+    )
+    builder = batch_builder.BatchBuilder(args, controller=controller)
+    monkeypatch.setattr(builder, "split_by_dp", lambda data: data)
+    monkeypatch.setattr(batch_builder.ray, "get", lambda ref: ref)
+    for i in (6, 7):
+        builder.rollout_id = i
+        builder.replay_converted({}, f"batch:{i}")
+    builder.training_completed(6)
+    assert completed == ["batch:6"]
+    builder.training_completed(7)
+    assert completed == ["batch:6", "batch:7"]
+    assert not builder._pending_batches
+
+
+def test_bound_rollout_rechecks_serving_topology_and_expires(monkeypatch):
+    import ray
+
+    from slime.opd.synchronous_policy import require_binding, run_bound_batch
+
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+    args = Namespace(
+        use_opd=True,
+        opd_objective="full_vocab_reverse_kl",
+        opd_resolved={"sync_policy_binding": True, "prefetch_rollouts": False},
+    )
+    manager = Namespace(args=args, serving=object(), servers={})
+    engine = Namespace(
+        get_url=Namespace(remote=lambda: "http://student:8000"), get_weight_version=Namespace(remote=lambda: "9")
+    )
+    server = Namespace(update_weights=True, engines=[engine], num_new_engines=0)
+    manager.health_monitoring_resume = lambda: manager.servers.update(student=server)
+    captured = []
+
+    def generate(rollout_id):
+        binding = require_binding(args)
+        assert binding.version == "9" and binding.endpoint("managed") == "http://student:8000/v1"
+        captured.append(binding)
+        if rollout_id == 2:
+            server.num_new_engines = 1
+        return "batch"
+
+    manager.generate = generate
+    assert run_bound_batch(manager, 1, "9") == "batch"
+    with pytest.raises(ValueError, match="membership changed"):
+        run_bound_batch(manager, 2, "9")
+    assert not any(binding.active for binding in captured)
+    assert not hasattr(args, "_opd_sync_policy_binding")

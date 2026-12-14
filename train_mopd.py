@@ -20,9 +20,7 @@ def should_prefetch(config, rollout_id, num_rollout, checkpoint_due):
 
 def submit_rollout(manager, actor, config, rollout_id, *, evaluation=False):
     if config["sync_policy_binding"]:
-        return manager.generate_sync_mopd.remote(
-            rollout_id, actor.get_opd_policy_version(), evaluation=evaluation
-        )
+        return manager.generate_sync_mopd.remote(rollout_id, actor.get_opd_policy_version(), evaluation=evaluation)
     method = manager.eval if evaluation else manager.generate
     return method.remote(rollout_id)
 
@@ -37,6 +35,7 @@ def validate_coordinator(args):
         raise ValueError("This coordinator currently supports the standard completed-trajectory SGLang rollout")
     if config["sync_policy_binding"]:
         from slime.opd.synchronous_policy import validate_sync_config
+
         validate_sync_config(args)
 
 
@@ -46,17 +45,17 @@ def train_loop(args, pgs, rollout_manager, per_epoch):
     actor, _ = create_training_models(args, pgs, rollout_manager)
     actor.update_weights()
     ray.get(rollout_manager.training_ready.remote())
-    pending = None
+    pending = prefetched = None
     try:
         if args.eval_interval is not None and not args.skip_eval_before_train:
             ray.get(submit_rollout(rollout_manager, actor, config, args.start_rollout_id, evaluation=True))
         for rollout_id in range(args.start_rollout_id, args.num_rollout):
             opd_metrics.begin()
-            if pending is None:
-                pending = submit_rollout(rollout_manager, actor, config, rollout_id)
-            current = ray.get(pending)
+            if prefetched is None:
+                current = ray.get(submit_rollout(rollout_manager, actor, config, rollout_id))
+            else:
+                current, prefetched = prefetched, None
             checkpoint_due = should_run_periodic_action(rollout_id, args.save_interval, per_epoch, args.num_rollout)
-            pending = None
             if should_prefetch(config, rollout_id, args.num_rollout, checkpoint_due):
                 pending = rollout_manager.generate.remote(rollout_id + 1)
             learner_results = ray.get(actor.async_train(rollout_id, current))
@@ -68,7 +67,8 @@ def train_loop(args, pgs, rollout_manager, per_epoch):
                 excluded_s = time.perf_counter() - save_start
             # Finish student generation before publishing; teacher prefill is frozen and may continue.
             if pending is not None:
-                ray.get(pending)
+                prefetched = ray.get(pending)
+                pending = None
             actor.update_weights()
             workload = ray.get(rollout_manager.pop_opd_metrics.remote(rollout_id))
             opd_metrics.finish(rollout_id, learner_results, workload, excluded_s)

@@ -12,6 +12,46 @@ import torch.multiprocessing as mp
 NUM_GPUS = 2
 
 
+def _check_packed_targets(rank, group, weight):
+    from slime.opd.megatron import _load_targets
+
+    head_calls = []
+
+    def head(target, weight, rank):
+        head_calls.append(target["teacher_id"])
+        return weight
+
+    def hidden(target, tokens, length):
+        assert rank == 0
+        return torch.arange(tokens[0], tokens[0] + length, dtype=torch.bfloat16)[:, None].expand(-1, 32)
+
+    runtime = Namespace(head=head, hidden=hidden)
+    masks = [torch.tensor([1, 0, 1]), torch.tensor([1, 0]), torch.tensor([0, 1])]
+    inputs = [(torch.arange(4 * i, 4 * i + 4), mask) for i, mask in enumerate(masks)]
+    batch = {
+        "opd_targets": [dict(teacher_id=name, request_id=str(i), version="1") for i, name in enumerate("aba")],
+        "_opd_cpu_inputs": inputs,
+        "total_lengths": [4] * 3,
+        "response_lengths": [3, 2, 2],
+    }
+    a, b = _load_targets(runtime, batch, weight, group, rank)
+    assert head_calls == ["a", "b"]
+    assert a[0].tolist() == [0, 2, 10] and a[1][:, 0].tolist() == [0, 2, 9]
+    assert b[0].tolist() == [5] and b[1][:, 0].tolist() == [4]
+    for mask in masks:
+        mask.zero_()
+    groups = _load_targets(runtime, batch, weight, group, rank)
+    assert all(len(rows) == len(values) == 0 for rows, values, _ in groups)
+    masks[0][0] = rank
+    with pytest.raises(ValueError, match="Mismatched teacher"):
+        _load_targets(runtime, batch, weight, group, rank)
+    masks[0][0] = 0
+    if rank == 0:
+        runtime.hidden = None
+    with pytest.raises(RuntimeError, match="target loading failed"):
+        _load_targets(runtime, batch, weight, group, rank)
+
+
 def _head_worker(rank, rendezvous, sp):
     torch.cuda.set_device(rank)
     from megatron.core import mpu
@@ -80,6 +120,8 @@ def _head_worker(rank, rendezvous, sp):
         torch.testing.assert_close(local_h.grad.squeeze(1), dh.chunk(2)[rank] if sp else dh, atol=0.063, rtol=0.04)
         torch.testing.assert_close(layer.weight.main_grad, dw.chunk(2)[rank].float(), atol=0.063, rtol=0.04)
         assert not layer.weight.grad.count_nonzero()
+        if not sp:
+            _check_packed_targets(rank, mpu.get_tensor_model_parallel_group(), layer.weight)
     finally:
         mpu.destroy_model_parallel()
         dist.destroy_process_group()

@@ -1,5 +1,6 @@
 """Instance-scoped head adapter and direct teacher-to-learner target loading."""
 
+import hashlib
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -132,6 +133,7 @@ class Targets:
             _, evicted = self.heads.popitem(last=False)
             collector.add("head_cache_evictions", 1)
             collector.add("head_cache_evicted_bytes", evicted.numel() * evicted.element_size())
+            del evicted
         with collector.time("head_h2d", gpu=weight.is_cuda):
             head = head.to(device=weight.device, dtype=weight.dtype)
         self.heads[key] = head
@@ -177,7 +179,8 @@ class Targets:
                 if response.status_code == 404:
                     collector.add("hidden_resubmits", 1)
                     retry = self.client.post(
-                        endpoint + "/submit", json=target | {"tokens": tokens, "response_length": response_length}
+                        endpoint + "/submit",
+                        json=target | {"tokens": tokens, "response_length": response_length, "learner_request": True},
                     )
                     if retry.status_code != 429:
                         retry.raise_for_status()
@@ -187,6 +190,82 @@ class Targets:
                     response.raise_for_status()
             time.sleep(0.05)
         raise TimeoutError(f"Timed out waiting for teacher {target['teacher_id']}")
+
+
+def _cat(parts):
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+def _load_targets(runtime, batch, weight, group, rank):
+    """Pack active prediction rows by teacher before a single H2D and TP broadcast."""
+    from megatron.core import mpu
+
+    collector = get_collector()
+    size = dist.get_world_size(group)
+    inputs = batch.get("_opd_cpu_inputs")
+    if inputs is None:
+        inputs = zip(batch["unconcat_tokens"], batch["loss_masks"], strict=True)
+    offsets, grouped, heads = 0, {}, {}
+    signatures = []
+    error = None
+    try:
+        for target, (tokens, mask), total, length in zip(
+            batch["opd_targets"], inputs, batch["total_lengths"], batch["response_lengths"], strict=True
+        ):
+            if length <= 0 or total <= length or len(mask) != length or len(tokens) != total:
+                raise ValueError(
+                    f"Invalid MOPD alignment: total_length={total}, response_length={length}, mask_length={len(mask)}"
+                )
+            name = target["teacher_id"]
+            selected = mask.cpu().nonzero(as_tuple=True)[0]
+            if size > 1:
+                signatures.append(
+                    (
+                        name,
+                        target["version"],
+                        target["request_id"],
+                        total,
+                        length,
+                        hashlib.sha256(selected.numpy()).digest(),
+                    )
+                )
+            rows, parts = grouped.setdefault(name, ([], []))
+            rows.append(selected + (offsets + total - length - 1))
+            offsets += total
+            if name not in heads:
+                heads[name] = runtime.head(target, weight, rank)
+            if rank == 0:
+                with collector.time("target_wait"):
+                    hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
+                parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
+        indices = [_cat(rows) for rows, _ in grouped.values()]
+        counts = [len(index) for index in indices]
+        row_groups = _cat(indices).to(weight.device, non_blocking=True).split(counts)
+        if rank == 0:
+            packed = _cat([part for _, parts in grouped.values() for part in parts])
+            with collector.time("hidden_h2d", gpu=weight.is_cuda):
+                packed = packed.to(weight.device, non_blocking=True)
+        else:
+            packed = weight.new_empty(sum(counts), weight.shape[1])
+    except Exception as exc:
+        if size == 1:
+            raise
+        error = repr(exc)
+    if size > 1:
+        # Every rank must agree on both teacher order and selected rows before
+        # entering collectives. Propagate download failures to all peers once.
+        reports = [None] * size
+        dist.all_gather_object(reports, (error, signatures), group=group)
+        if errors := [err for err, _ in reports if err]:
+            raise RuntimeError(f"MOPD target loading failed: {errors}")
+        if any(signature != signatures for _, signature in reports):
+            raise ValueError("Mismatched teacher requests or masks within the learner TP group")
+
+    if size > 1 and packed.numel():
+        with collector.time("hidden_tp_broadcast", gpu=weight.is_cuda):
+            dist.broadcast(packed, src=mpu.get_tensor_model_parallel_src_rank(), group=group)
+    collector.add("masked_head_rows_skipped", sum(batch["response_lengths"]) - sum(counts))
+    return list(zip(row_groups, packed.split(counts), heads.values(), strict=True))
 
 
 @contextmanager
@@ -223,54 +302,21 @@ def distillation_head(args, model, batch):
         > runtime.cfg["head_cache_bytes"]
     ):
         raise ValueError("Microbatch frozen heads exceed head_cache_bytes; increase budget or reduce packing")
-    # A TP group must use identical requests and therefore the same collective sequence.
-    signatures = [None] * dist.get_world_size(group)
-    dist.all_gather_object(signatures, [t["request_id"] for t in targets], group=group)
-    if any(s != signatures[0] for s in signatures):
-        raise ValueError("Mismatched teacher requests within the learner TP group")
-    hidden_parts, heads = [], {}
-    for target, tokens, length in zip(targets, batch["unconcat_tokens"], batch["response_lengths"], strict=True):
-        error, hidden = None, None
-        try:
-            heads[target["teacher_id"]] = runtime.head(target, weight, rank)
-            if rank == 0:
-                with collector.time("target_wait"):
-                    hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
-                with collector.time("hidden_h2d", gpu=weight.is_cuda):
-                    hidden = hidden.to(weight.device)
-        except Exception as exc:
-            error = str(exc)
-        errors = [None] * dist.get_world_size(group)
-        dist.all_gather_object(errors, error, group=group)
-        if any(errors):
-            raise RuntimeError(f"MOPD target loading failed: {errors}")
-        if rank != 0:
-            hidden = torch.empty(length, weight.shape[1], dtype=weight.dtype, device=weight.device)
-        with collector.time("hidden_tp_broadcast", gpu=weight.is_cuda):
-            dist.broadcast(hidden, src=mpu.get_tensor_model_parallel_src_rank(), group=group)
-        hidden_parts.append(hidden)
+    groups = _load_targets(runtime, batch, weight, group, rank)
     collector.add("target_prepare_s", time.perf_counter() - prepare_started)
     collector.observe("head_cache_bytes", sum(t.numel() * t.element_size() for t in runtime.heads.values()))
 
     def forward(layer, input_, weight=None, **kwargs):
         hidden = gather_hidden(layer, input_).squeeze(1)
         output = hidden.new_zeros(hidden.shape[0], dtype=torch.float32)
-        offset, grouped = 0, {}
-        for target, th, total, response in zip(
-            targets, hidden_parts, batch["total_lengths"], batch["response_lengths"], strict=True
-        ):
-            start, end = offset + total - response - 1, offset + total - 1
-            group_rows, group_hidden = grouped.setdefault(target["teacher_id"], ([], []))
-            group_rows.append(torch.arange(start, end, device=hidden.device))
-            group_hidden.append(th)
-            offset += total
-        for teacher_id, (rows, teacher_parts) in grouped.items():
-            rows = torch.cat(rows)
+        # Keep zero-row groups in the graph for DDP's LM-head hook, even
+        # when the entire microbatch was masked out.
+        for rows, teacher_hidden, teacher_head in groups:
             values = fused_linear_reverse_kl(
                 hidden.index_select(0, rows),
                 weight if weight is not None else layer.weight,
-                torch.cat(teacher_parts),
-                heads[teacher_id],
+                teacher_hidden,
+                teacher_head,
                 vocab_size=runtime.identity["vocab_size"],
                 tp_group=group,
                 chunk_tokens=runtime.cfg["chunk_tokens"],
@@ -296,7 +342,7 @@ def loss(args, batch, output, sum_of_sample_mean):
     for total, response, mask in zip(
         batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], strict=True
     ):
-        if response <= 0 or total < response or len(mask) != response:
+        if response <= 0 or total <= response or len(mask) != response:
             raise ValueError(
                 f"Invalid MOPD alignment: total_length={total}, response_length={response}, mask_length={len(mask)}"
             )

@@ -178,6 +178,7 @@ def log_rollout_data(
             "source_names",
             "local_raw_reward",
             "opd_targets",
+            "_opd_cpu_inputs",
             "opd_domains",
             "weight_versions",
         }

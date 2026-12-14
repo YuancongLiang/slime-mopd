@@ -60,6 +60,9 @@ class DataSource(abc.ABC):
 
 # TODO may further refactor data-loading part later
 class RolloutDataSource(DataSource):
+    # Custom sources may initialize only the standard cursor fields.
+    opd_sampler = None
+
     def __init__(self, args):
         self.args = args
         self.consumers = {}
@@ -101,7 +104,6 @@ class RolloutDataSource(DataSource):
         else:
             self.dataset = None
 
-        self.opd_sampler = None
         if getattr(args, "opd_resolved", None) and args.use_opd:
             from slime.opd.sampling import DomainSampler
 

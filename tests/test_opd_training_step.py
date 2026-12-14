@@ -1,7 +1,9 @@
 """Tiny tied-embedding GPT: HTTP teacher hidden -> MOPD head -> Megatron DDP gradients."""
 
+import os
 from argparse import Namespace
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,6 +15,9 @@ NUM_GPUS = 1
 
 def _step_worker(rank, rendezvous, tied):
     torch.cuda.set_device(0)
+    if torch.cuda.get_device_capability()[0] == 8:
+        # TE 2.18 can select FA4 forward on Ampere without a matching backward kernel.
+        os.environ.setdefault("NVTE_FLASH_ATTN_V4", "0")
     from megatron.core import mpu, tensor_parallel
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
     from megatron.core.models.gpt import GPTModel
@@ -26,7 +31,7 @@ def _step_worker(rank, rendezvous, tied):
     from slime.opd.linear_kl import Workspace
     from slime.opd.megatron import Targets, distillation_head, gather_hidden, head_forward, head_weight, loss
     from slime.opd.protocol import request_id
-    from slime.opd.teacher_server import TargetStore, build_app
+    from slime.opd.teacher_server import TargetStore, _response_hidden, build_app
 
     dist.init_process_group("nccl", init_method=rendezvous, rank=0, world_size=1, timeout=timedelta(seconds=120))
     mpu.initialize_model_parallel()
@@ -93,10 +98,8 @@ def _step_worker(rank, rendezvous, tied):
         store = TargetStore(info, 1 << 20, 8, 64, 3600)
         handle = run_app_in_thread(build_app(store, teacher_head), host="127.0.0.1", port=0)
         endpoint = f"http://127.0.0.1:{handle.port}"
-        targets, offset = [], 0
-        for tokens, total, response in zip(
-            data["tokens"], data["total_lengths"], data["response_lengths"], strict=True
-        ):
+        targets = []
+        for tokens, response in zip(data["tokens"], data["response_lengths"], strict=True):
             target = {
                 "teacher_id": "teacher",
                 "version": "v1",
@@ -104,11 +107,12 @@ def _step_worker(rank, rendezvous, tied):
                 "request_id": request_id("teacher", "v1", tokens.tolist(), response),
             }
             store.submit(target | {"tokens": tokens.tolist(), "response_length": response})
-            key, _ = store.next()
-            th = hidden[0, offset + total - response - 1 : offset + total - 1].cpu().contiguous()
-            store.finish(key, save({"hidden": th}))
             targets.append(target)
-            offset += total
+        jobs = store.next_batch(sum(data["total_lengths"]))
+        responses = _response_hidden(hidden, data["total_lengths"], data["response_lengths"])
+        for (key, _), response in zip(jobs, responses, strict=True):
+            store.finish(key, save({"hidden": response}))
+        assert store.stats()["counters"]["prefill_batches"] == 1
         batch["opd_targets"] = targets
         cfg = {
             "teachers": {"teacher": {"version": "v1", "endpoints": [endpoint]}},
@@ -163,6 +167,78 @@ def _step_worker(rank, rendezvous, tied):
                 rtol=0.05,
                 msg=lambda message, name=name: f"{name}: {message}",
             )
+        # Exercise the actual 0.4 schedule with both masked rows and a
+        # completely empty microbatch. The optimizer observes DDP main_grad.
+        from slime.backends.megatron_utils.model import train_one_step
+        from slime.observability.opd_metrics import get_collector
+
+        class Optimizer:
+            def zero_grad(self):
+                for parameter in student.parameters():
+                    parameter.grad = None
+
+            def step(self):
+                wrapped.finish_grad_sync()
+                self.grads = [p.main_grad.detach().clone() for p in student.parameters()]
+                return True, 0.0, 0
+
+        optimizer = Optimizer()
+        scheduler = Namespace(step=lambda increment: None)
+        cfg["max_policy_lag_optimizer_steps"] = 1
+        args = Namespace(
+            use_opd=True,
+            opd_objective="full_vocab_reverse_kl",
+            opd_resolved=cfg,
+            _opd_version_steps={"7": 0},
+            _opd_optimizer_steps=0,
+            opd_metrics_interval=1,
+            custom_megatron_before_train_step_hook_path=None,
+            save_debug_train_data=None,
+            data_pad_size_multiplier=16,
+            allgather_cp=False,
+            enable_mtp_training=False,
+            seq_length=16,
+            micro_batch_size=1,
+            decoder_seq_length=None,
+            ci_test=False,
+            calculate_per_token_loss=False,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+            rollout_top_p=1.0,
+            loss_type="full_vocab_opd",
+            recompute_loss_function=False,
+        )
+        data.update(opd_targets=targets, weight_versions=[["7"], ["7"]])
+        collector = get_collector()
+        for masked in (False, True):
+            if masked:
+                data["loss_masks"] = [torch.zeros_like(t) for t in data["loss_masks"]]
+                data["rollout_mask_sums"] = [torch.tensor(0, device="cuda")] * 2
+            data["_opd_cpu_inputs"] = [
+                (t.cpu(), m.cpu()) for t, m in zip(data["tokens"], data["loss_masks"], strict=True)
+            ]
+            for target, tokens, length, th in zip(
+                targets, data["tokens"], data["response_lengths"], responses, strict=True
+            ):
+                store.submit(target | {"tokens": tokens.tolist(), "response_length": length})
+                key, _ = store.next()
+                store.finish(key, save({"hidden": th}))
+            collector.start(args, 0)
+            with patch("slime.backends.megatron_utils.model.get_args", return_value=args):
+                metrics, _ = train_one_step(
+                    args, 0, 0, [DataIterator(data, [[0, 1]])], [wrapped], optimizer, scheduler, 1, 2
+                )
+            counters = collector.snapshot()["counters"]
+            assert counters["head_loss_rows"] == (0 if masked else 4)
+            assert counters["masked_head_rows_skipped"] == (5 if masked else 1)
+            assert metrics["opd_reverse_kl"] == pytest.approx(0 if masked else actual.item() / 2, abs=1e-6)
+            for grad, ref in zip(optimizer.grads, reference.parameters(), strict=True):
+                if masked:
+                    assert not grad.count_nonzero()
+                else:
+                    torch.testing.assert_close(grad, ref.grad.float() / 2, atol=0.006, rtol=0.05)
+        assert args._opd_optimizer_steps == 2
+        collector.__init__()
         runtime.client.close()
     finally:
         if handle is not None:

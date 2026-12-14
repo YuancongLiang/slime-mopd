@@ -1,7 +1,7 @@
 """Chunked linear reverse KL with bounded vocabulary scratch and TP support."""
 
-import threading
 import math
+import threading
 from contextlib import contextmanager
 
 import torch
@@ -18,20 +18,23 @@ class Workspace:
         self.lock = threading.Lock()
 
     @contextmanager
-    def lease(self, hidden, weight, chunk):
+    def lease(self, hidden, weight, chunk, backend="torch"):
         with self.lock:
             stream = torch.cuda.current_stream(hidden.device).cuda_stream if hidden.is_cuda else 0
             dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+            # TileLang converts BF16 to FP32 in registers while reducing each
+            # tile. The projection buffers themselves can stay in BF16.
+            if backend == "tilelang":
+                dtype = hidden.dtype
             key = (hidden.device, hidden.dtype, dtype, weight.shape, chunk, stream)
             if key not in self.buffers:
-                c, v, h = chunk, weight.shape[0], weight.shape[1]
+                c, v = chunk, weight.shape[0]
                 self.buffers[key] = {
                     "s": torch.empty(c, v, device=hidden.device, dtype=dtype),
                     "t": torch.empty(c, v, device=hidden.device, dtype=dtype),
-                    "projection": torch.empty(c, v, device=hidden.device, dtype=hidden.dtype),
-                    "grad_logits": torch.empty(c, v, device=hidden.device, dtype=hidden.dtype),
-                    "input": torch.empty(c, h, device=hidden.device, dtype=hidden.dtype),
                 }
+                if dtype != hidden.dtype:
+                    self.buffers[key]["projection"] = torch.empty(c, v, device=hidden.device, dtype=hidden.dtype)
                 get_collector().add("workspace_allocations", 1)
                 get_collector().add(
                     "workspace_allocated_bytes",
@@ -41,8 +44,23 @@ class Workspace:
 
 
 def _project(x, weight, out, temporary, temperature):
-    torch.mm(x, weight.t(), out=temporary)
-    out.copy_(temporary).div_(temperature)
+    if temporary is None:
+        torch.mm(x, weight.t(), out=out)
+    else:
+        torch.mm(x, weight.t(), out=temporary)
+        out.copy_(temporary)
+    if temperature != 1.0:
+        out.div_(temperature)
+
+
+def _project_pair(hidden, weight, th, tw, scratch, ts, tt, backend):
+    count = hidden.shape[0]
+    s, t = scratch["s"][:count], scratch["t"][:count]
+    temporary = scratch["projection"][:count] if "projection" in scratch else None
+    # For TileLang, temperature division is fused into FP32 statistics/dZ.
+    _project(hidden, weight, s, temporary, 1.0 if backend == "tilelang" else ts)
+    _project(th, tw, t, temporary, 1.0 if backend == "tilelang" else tt)
+    return s, t, temporary
 
 
 def _reduce(tensor, op, group):
@@ -51,38 +69,43 @@ def _reduce(tensor, op, group):
             dist.all_reduce(tensor, op=op, group=group)
 
 
-def _stats(s, t, valid, group, backend):
+def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0):
     if valid == 0 and (group is None or dist.get_world_size(group) == 1):
         zeros = s.new_zeros(s.shape[0], dtype=torch.float32)
         return zeros, s.new_zeros((4, s.shape[0]), dtype=torch.float32)
     if backend == "tilelang":
         from .tilelang_kl import statistics
 
-        return statistics(s, t, valid, group)
-    s[:, valid:] = -torch.inf
-    t[:, valid:] = -torch.inf
-    maxima = torch.stack((s.max(-1).values, t.max(-1).values))
+        return statistics(s, t, valid, group, ts, tt)
+    # Ignore padded columns entirely, including on an empty TP shard.
+    s, t = s[:, :valid], t[:, :valid]
+    if valid:
+        maxima = torch.stack((s.amax(-1), t.amax(-1)))
+    else:
+        maxima = s.new_full((2, s.shape[0]), -torch.inf)
     _reduce(maxima, dist.ReduceOp.MAX, group)
-    a, b = s - maxima[0, :, None], t - maxima[1, :, None]
-    difference = a - b
-    difference[:, valid:] = 0
-    p = a.exp()
-    moments = torch.stack((p.sum(-1), b.exp().sum(-1), (p * difference).sum(-1)))
+    s.sub_(maxima[0, :, None])
+    t.sub_(maxima[1, :, None])
+    difference = s - t
+    moments = torch.stack((s.exp_().sum(-1), t.exp_().sum(-1), difference.mul_(s).sum(-1)))
     _reduce(moments, dist.ReduceOp.SUM, group)
     mean = moments[2] / moments[0]
     kl = mean - moments[0].log() + moments[1].log()
     return kl, torch.stack((maxima[0], maxima[1], moments[0], mean))
 
 
-def _gradient(s, t, valid, stats, upstream, temperature, backend):
+def _gradient(s, t, valid, stats, upstream, temperature, backend, *, ts=1.0, tt=1.0):
     if backend == "tilelang":
         from .tilelang_kl import gradient
 
-        return gradient(s, t, valid, stats, upstream, temperature)
-    a, b = s - stats[0, :, None], t - stats[1, :, None]
-    s.copy_(a.exp() / stats[2, :, None] * (a - b - stats[3, :, None]))
-    s[:, valid:] = 0
-    s.mul_(upstream[:, None] / temperature)
+        return gradient(s, t, valid, stats, upstream, temperature, ts, tt)
+    if valid:
+        a, b = s[:, :valid], t[:, :valid]
+        a.sub_(stats[0, :, None])
+        b.sub_(stats[1, :, None]).neg_().add_(a).sub_(stats[3, :, None])
+        a.exp_().div_(stats[2, :, None]).mul_(b).mul_(upstream[:, None] / temperature)
+    if valid < s.shape[1]:
+        s[:, valid:] = 0
     return s
 
 
@@ -113,15 +136,14 @@ class _LinearReverseKL(torch.autograd.Function):
         collector.add("head_loss_rows", n)
         with (
             collector.time("head_loss_forward", gpu=hidden.is_cuda),
-            workspace.lease(hidden, weight, chunk) as scratch,
+            workspace.lease(hidden, weight, chunk, backend) as scratch,
         ):
             for start in range(0, n, chunk):
                 end = min(start + chunk, n)
-                count = end - start
-                s, t, projection = (scratch[k][:count] for k in ("s", "t", "projection"))
-                _project(hidden[start:end], weight, s, projection, ts)
-                _project(teacher_hidden[start:end], teacher_weight, t, projection, tt)
-                loss[start:end], saved[:, start:end] = _stats(s, t, valid, group, backend)
+                s, t, _ = _project_pair(
+                    hidden[start:end], weight, teacher_hidden[start:end], teacher_weight, scratch, ts, tt, backend
+                )
+                loss[start:end], saved[:, start:end] = _stats(s, t, valid, group, backend, ts, tt)
         ctx.save_for_backward(hidden, weight, teacher_hidden, teacher_weight, saved)
         ctx.options = (valid, group, chunk, ts, tt, backend, workspace, accumulate_main_grad)
         return loss
@@ -134,15 +156,17 @@ class _LinearReverseKL(torch.autograd.Function):
         dw = weight.main_grad if main_grad else torch.zeros_like(weight)
         with (
             get_collector().time("head_loss_backward", gpu=hidden.is_cuda),
-            workspace.lease(hidden, weight, chunk) as scratch,
+            workspace.lease(hidden, weight, chunk, backend) as scratch,
         ):
             for start in range(0, hidden.shape[0], chunk):
                 end = min(start + chunk, hidden.shape[0])
-                count = end - start
-                s, t, projection, dz = (scratch[k][:count] for k in ("s", "t", "projection", "grad_logits"))
-                _project(hidden[start:end], weight, s, projection, ts)
-                _project(th[start:end], tw, t, projection, tt)
-                dz.copy_(_gradient(s, t, valid, saved[:, start:end], upstream[start:end], ts, backend))
+                s, t, projection = _project_pair(
+                    hidden[start:end], weight, th[start:end], tw, scratch, ts, tt, backend
+                )
+                dz = _gradient(s, t, valid, saved[:, start:end], upstream[start:end], ts, backend, ts=ts, tt=tt)
+                if projection is not None:
+                    # Both projections have been consumed. Reuse the low-precision buffer for dZ.
+                    dz = projection.copy_(dz)
                 torch.mm(dz, weight, out=dh[start:end])
                 if dw.dtype == dz.dtype:
                     dw.addmm_(dz.t(), hidden[start:end])

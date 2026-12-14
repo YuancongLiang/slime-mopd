@@ -1,5 +1,6 @@
 """Real MCore schedule coverage for sampled OPD metrics and profiling hooks."""
 
+import os
 from argparse import Namespace
 from collections import Counter
 from datetime import timedelta
@@ -15,6 +16,9 @@ NUM_GPUS = 1
 
 def _schedule_worker(rank, rendezvous):
     torch.cuda.set_device(3 if torch.cuda.device_count() > 3 else 0)
+    if torch.cuda.get_device_capability()[0] == 8:
+        # TE 2.18 can select FA4 forward on Ampere without a matching backward kernel.
+        os.environ.setdefault("NVTE_FLASH_ATTN_V4", "0")
     from megatron.core import mpu, tensor_parallel
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
     from megatron.core.models.gpt import GPTModel

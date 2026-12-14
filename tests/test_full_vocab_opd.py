@@ -86,3 +86,37 @@ def test_tilelang_linear_backward():
     torch.testing.assert_close(actual, ref, atol=1e-4, rtol=2e-5)
     for a, b in zip(actual_grad, grad, strict=True):
         torch.testing.assert_close(a, b, atol=0.03125, rtol=0.02)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("backend,bytes_per_logit", [("torch", 10), ("tilelang", 4)])
+def test_bf16_workspace_and_temperature(backend, bytes_per_logit):
+    torch.manual_seed(17)
+    h = torch.randn(23, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(1027, 64, device="cuda", dtype=torch.bfloat16) * 0.1).requires_grad_()
+    th, tw = torch.randn_like(h), torch.randn_like(w) * 0.1
+    upstream = torch.randn(23, device="cuda")
+    p = ((h @ w.t())[:, :999].float() / 0.7).log_softmax(-1)
+    q = ((th @ tw.t())[:, :999].float() / 1.3).log_softmax(-1)
+    expected = (p.exp() * (p - q)).sum(-1)
+    reference = torch.autograd.grad(expected, (h, w), upstream)
+    workspace = Workspace()
+    loss = fused_linear_reverse_kl(
+        h,
+        w,
+        th,
+        tw,
+        vocab_size=999,
+        student_temperature=0.7,
+        teacher_temperature=1.3,
+        backend=backend,
+        workspace=workspace,
+        chunk_tokens=8,
+    )
+    grads = torch.autograd.grad(loss, (h, w), upstream)
+    torch.testing.assert_close(loss, expected, atol=3e-6, rtol=1e-5)
+    for actual, ref in zip(grads, reference, strict=True):
+        torch.testing.assert_close(actual, ref, atol=0.002, rtol=0.03)
+    assert not grads[1][999:].count_nonzero()
+    (buffers,) = workspace.buffers.values()
+    assert sum(t.nbytes for t in buffers.values()) == 8 * 1027 * bytes_per_logit

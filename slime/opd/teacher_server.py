@@ -5,10 +5,9 @@ The HTTP thread owns metadata/CPU tensors; only the main thread enters CUDA/NCCL
 """
 
 import hashlib
-import queue
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 from .protocol import request_id
 
@@ -24,7 +23,8 @@ class TargetStore:
         self.entries = {}
         self.reserved = 0
         self.lock = threading.Lock()
-        self.pending = queue.Queue(maxsize=max_requests)
+        self.ready = threading.Condition(self.lock)
+        self.pending = OrderedDict()  # FIFO with O(1) cancellation and promotion.
         self.counters = defaultdict(int)
         self.timings = {}
 
@@ -36,9 +36,33 @@ class TargetStore:
                 self._remove(key)
 
     def _remove(self, key):
+        self.pending.pop(key, None)
         entry = self.entries.pop(key, None)
         if entry is not None:
             self.reserved -= entry["bytes"]
+
+    def _make_room(self, required):
+        # DP scheduling may consume targets in a different order than rollout.
+        # On a learner miss reclaim speculative work, never a running forward
+        # or an outstanding learner request. Only evict if the new job can fit.
+        needed = self.reserved + required - self.max_bytes
+        victims = []
+        for state in ("queued", "ready"):
+            for key, entry in reversed(self.entries.items()):
+                if entry["state"] != state or entry["demand"]:
+                    continue
+                victims.append(key)
+                needed -= entry["bytes"]
+                if needed <= 0:
+                    for victim in victims:
+                        self._remove(victim)
+                    self.counters["speculative_evictions"] += len(victims)
+                    return
+
+    def _promote(self, key):
+        self.entries[key]["demand"] = True
+        if key in self.pending:
+            self.pending.move_to_end(key, last=False)
 
     def submit(self, payload):
         info = self.info
@@ -59,19 +83,21 @@ class TargetStore:
             raise ValueError("A single target exceeds the server byte budget")
         with self.lock:
             self._prune()
+            demand = payload.get("learner_request") is True
             if key in self.entries:
+                if demand:
+                    self._promote(key)
                 self.counters["duplicate_submissions"] += 1
                 return key
-            if (
-                len(self.entries) >= self.max_requests
-                or self.reserved + required > self.max_bytes
-                or self.pending.full()
-            ):
+            if demand and (len(self.entries) >= self.max_requests or self.reserved + required > self.max_bytes):
+                self._make_room(required)
+            if len(self.entries) >= self.max_requests or self.reserved + required > self.max_bytes:
                 self.counters["capacity_rejections"] += 1
                 raise CapacityError("Teacher queue/cache is full; defer target until learner consumption")
             canonical = {"tokens": tokens, "response_length": length}
             self.entries[key] = {
                 "payload": canonical,
+                "demand": demand,
                 "state": "queued",
                 "bytes": required,
                 "created": time.monotonic(),
@@ -80,18 +106,34 @@ class TargetStore:
             }
             self.counters["submitted_requests"] += 1
             self.reserved += required
-            self.pending.put_nowait(key)
+            self.pending[key] = None
+            if demand:
+                self._promote(key)
+            self.ready.notify()
         return key
 
     def next(self):
-        while True:
-            key = self.pending.get()
-            with self.lock:
-                if key in self.entries:
-                    entry = self.entries[key]
-                    entry["state"] = "running"
-                    entry["metrics"]["queue_s"] = time.monotonic() - entry["created"]
-                    return key, entry["payload"]
+        return self.next_batch(0)[0]
+
+    def next_batch(self, token_budget):
+        """Wait for one job, then pack already queued trajectories without a batching delay."""
+        batch, used = [], 0
+        with self.ready:
+            self.ready.wait_for(lambda: self.pending)
+            while self.pending:
+                key = next(iter(self.pending))
+                entry = self.entries[key]
+                length = len(entry["payload"]["tokens"])
+                # An oversized request that fits max_context runs on its own.
+                if batch and used + length > token_budget:
+                    break
+                del self.pending[key]
+                used += length
+                entry["state"] = "running"
+                entry["metrics"]["queue_s"] = time.monotonic() - entry["created"]
+                batch.append((key, entry["payload"]))
+            self.counters["prefill_batches"] += 1
+        return batch
 
     def finish(self, key, result=None, error=None, metrics=None):
         with self.lock:
@@ -111,10 +153,12 @@ class TargetStore:
             # The request token list is no longer needed once its digest identifies the result.
             entry["payload"] = None
 
-    def get(self, key):
+    def get(self, key, *, demand=False):
         with self.lock:
             self._prune()
             entry = self.entries.get(key)
+            if demand and entry is not None and not entry["demand"]:
+                self._promote(key)
             return dict(entry) if entry is not None else None
 
     def release(self, key):
@@ -165,7 +209,7 @@ def build_app(store, head):
             return web.json_response({"error": str(exc)}, status=400)
 
     async def result(request):
-        entry = store.get(request.match_info["key"])
+        entry = store.get(request.match_info["key"], demand=True)
         if entry is None:
             return web.Response(status=404)
         if entry["state"] == "error":
@@ -191,9 +235,9 @@ def build_app(store, head):
             start, count = int(request.query["start"]), int(request.query["count"])
             if start < 0 or count <= 0 or count > head.shape[0] or start > head.shape[0] + count:
                 raise ValueError("Invalid head shard")
-            shard = torch.zeros(count, head.shape[1], dtype=torch.bfloat16)
-            valid = max(0, min(count, head.shape[0] - start))
-            shard[:valid].copy_(head[start : start + valid])
+            shard = head[start : start + count]
+            if shard.shape[0] < count:
+                shard = torch.nn.functional.pad(shard, (0, 0, 0, count - shard.shape[0]))
             return web.Response(
                 body=save({"head": shard}),
                 content_type="application/octet-stream",
@@ -211,12 +255,32 @@ def build_app(store, head):
     return app
 
 
+def _response_hidden(hidden, totals, lengths):
+    """Select the prediction positions in each independent packed sequence."""
+    import torch
+
+    offset, pieces = 0, []
+    for total, length in zip(totals, lengths, strict=True):
+        if not 0 < length < total or offset + total > hidden.shape[1]:
+            raise ValueError("Invalid hidden server response alignment")
+        offset += total
+        pieces.append(hidden[0, offset - length - 1 : offset - 1])
+    selected = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+    return selected.to(device="cpu", dtype=torch.bfloat16).contiguous().split(lengths)
+
+
 def add_arguments(parser):
     parser.add_argument("--opd-server-id", required=True)
     parser.add_argument("--opd-server-version", required=True)
     parser.add_argument("--opd-server-host", default="0.0.0.0")
     parser.add_argument("--opd-server-port", type=int, default=7999)
     parser.add_argument("--opd-server-max-bytes", type=int, default=8 * 1024**3)
+    parser.add_argument(
+        "--opd-server-batch-tokens",
+        type=int,
+        default=0,
+        help="Pack queued teacher requests up to this input token budget. Zero keeps one per forward.",
+    )
     parser.add_argument("--opd-server-max-requests", type=int, default=1024)
     parser.add_argument("--opd-server-max-context", type=int, default=32768)
     parser.add_argument("--opd-server-ttl", type=float, default=3600)
@@ -258,6 +322,8 @@ def main():
         <= 0
     ):
         raise ValueError("Teacher server limits must be positive")
+    if args.opd_server_batch_tokens < 0:
+        raise ValueError("--opd-server-batch-tokens must be nonnegative")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     init_gloo_group()
@@ -276,12 +342,20 @@ def main():
         raise ValueError("Hidden server requires a bias-free head")
     local_head = head_weight(module).detach().contiguous()
     identity = model_identity(args.hf_checkpoint)
-    head_parts = [torch.empty_like(local_head) for _ in range(args.world_size)] if args.rank == 0 else None
-    dist.gather(local_head, head_parts, dst=0)
+    # Avoid allocating a second full vocabulary on rank 0 just for concatenation.
+    if args.world_size == 1:
+        full_head = local_head
+    else:
+        full_head = (
+            local_head.new_empty(local_head.shape[0] * args.world_size, local_head.shape[1])
+            if args.rank == 0
+            else None
+        )
+        dist.gather(local_head, list(full_head.chunk(args.world_size)) if args.rank == 0 else None, dst=0)
     store, handle = None, None
     if args.rank == 0:
-        head = torch.cat(head_parts)[: identity["vocab_size"]].cpu().to(torch.bfloat16).contiguous()
-        del head_parts
+        head = full_head[: identity["vocab_size"]].to(device="cpu", dtype=torch.bfloat16).contiguous()
+        del full_head
         head_hash = hashlib.sha256(memoryview(head.view(torch.uint8).numpy())).hexdigest()
         info = identity | {
             "protocol": 1,
@@ -303,19 +377,23 @@ def main():
 
     try:
         while True:
-            request = [store.next() if args.rank == 0 else None]
-            dist.broadcast_object_list(request, src=0)
-            key, payload = request[0]
+            request = [store.next_batch(args.opd_server_batch_tokens) if args.rank == 0 else None]
+            if args.world_size > 1:
+                dist.broadcast_object_list(request, src=0)
+            jobs = request[0]
             service_started = time.perf_counter()
-            tokens = payload["tokens"]
-            length = payload["response_length"]
+            totals = [len(payload["tokens"]) for _, payload in jobs]
+            lengths = [payload["response_length"] for _, payload in jobs]
+            tokens = torch.tensor(
+                [token for _, payload in jobs for token in payload["tokens"]], device="cuda", dtype=torch.long
+            )
             data = {
-                "tokens": [torch.tensor(tokens, device="cuda", dtype=torch.long)],
-                "total_lengths": [len(tokens)],
-                "response_lengths": [length],
-                "loss_masks": [torch.ones(length, device="cuda", dtype=torch.int)],
+                "tokens": tokens.split(totals),
+                "total_lengths": totals,
+                "response_lengths": lengths,
+                "loss_masks": torch.ones(sum(lengths), device="cuda", dtype=torch.int).split(lengths),
             }
-            batch = get_batch(DataIterator(data, [[0]]), list(data), args.data_pad_size_multiplier)
+            batch = get_batch(DataIterator(data, [list(range(len(jobs)))]), list(data), args.data_pad_size_multiplier)
             if args.rank == 0:
                 torch.cuda.reset_peak_memory_stats()
                 prefill_start, prefill_end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -333,22 +411,20 @@ def main():
             if args.rank == 0:
                 prefill_end.record()
                 copy_started = time.perf_counter()
-                response_hidden = (
-                    hidden[0, len(tokens) - length - 1 : len(tokens) - 1]
-                    .to(device="cpu", dtype=torch.bfloat16)
-                    .contiguous()
-                )
-                # The existing blocking CPU copy makes the prefill events readable without another synchronization.
+                responses = _response_hidden(hidden, totals, lengths)
+                # Report the latency experienced by each job; prefill is shared.
                 metrics = {
                     "prefill_s": prefill_start.elapsed_time(prefill_end) / 1000,
                     "d2h_wait_s": time.perf_counter() - copy_started,
                     "rank0_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                 }
-                serialize_started = time.perf_counter()
-                result = save({"hidden": response_hidden})
-                metrics["serialize_s"] = time.perf_counter() - serialize_started
-                metrics["service_s"] = time.perf_counter() - service_started
-                store.finish(key, result, metrics=metrics)
+                for (key, _), response in zip(jobs, responses, strict=True):
+                    serialize_started = time.perf_counter()
+                    result = save({"hidden": response})
+                    metrics["serialize_s"] = time.perf_counter() - serialize_started
+                    metrics["service_s"] = time.perf_counter() - service_started
+                    store.finish(key, result, metrics=metrics)
+                del responses, response, result
             del hidden
     finally:
         if handle is not None:
