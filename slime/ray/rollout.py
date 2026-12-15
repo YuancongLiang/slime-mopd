@@ -252,6 +252,17 @@ class RolloutManager:
             return state_dict()
         return None
 
+    def weights_published(self):
+        # A restored checkpoint may reuse a step number or a serving version.
+        # Never reuse a previous process's bootstrap namespace.
+        version = uuid.uuid4().hex
+        self.args.rollout_environment_run_version = version
+        # A reattached manager replaces its Namespace, while the live
+        # scheduler/producer still owns the pre-recovery Namespace.
+        producer = getattr(self.data_source, "consumers", {}).get("fully_async")
+        if producer is not None:
+            producer.args.rollout_environment_run_version = version
+
     def training_ready(self):
         # train.py calls this only after publishing restored weights. Starting
         # producers earlier could generate with the failed attempt's weights.

@@ -24,8 +24,14 @@ from slime.data.transport import (
 from slime.observability import logging_utils
 from slime.observability.rollout_data_utils import validate_rollout_id_annotated
 from slime.ray.utils import add_default_ray_env_vars
-from slime.rollout.base_types import finalize_rollout_groups, iter_samples, prepare_retry_group
+from slime.rollout.base_types import (
+    finalize_rollout_groups,
+    iter_samples,
+    prepare_retry_group,
+    should_requeue_interrupted_group,
+)
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
+from slime.rollout.retry import ResamplingBudget
 from slime.rollout.sample_hooks import rollout_context
 from slime.utils.async_utils import get_async_loop
 from slime.utils.http_utils import get_rollout_num_engines, init_http_client
@@ -112,7 +118,13 @@ class RolloutScheduler:
                             continue
                         # Control RPCs share the wait loop with results. Never
                         # hold the condition lock waiting for a remote worker.
-                        ref = worker.pause.remote() if self.paused else worker.start.remote(self.rollout_id)
+                        version = getattr(self.args, "rollout_environment_run_version", None)
+                        if self.paused:
+                            ref = worker.pause.remote()
+                        elif version is None:
+                            ref = worker.start.remote(self.rollout_id)
+                        else:
+                            ref = worker.start.remote(self.rollout_id, version)
                         self.controls[ref] = (i, desired)
                     # One outstanding result request per worker. These requests
                     # only consume results; workers refill their pools locally.
@@ -159,6 +171,7 @@ class RolloutScheduler:
                 self.condition.notify_all()
 
     def generate(self, rollout_id, *, prefetch):
+        budget = ResamplingBudget(self.args, rollout_id)
         groups = []
         dropped_count = 0
         drop_reasons = Counter()
@@ -189,10 +202,18 @@ class RolloutScheduler:
                 # Fully async continuously replaces rejected groups. The
                 # finite-batch keep_when_insufficient fallback does not apply.
                 if not verdict.keep:
+                    try:
+                        budget.reject(verdict)
+                    except RuntimeError:
+                        self.demand = 0
+                        self.paused = True
+                        self.condition.notify_all()
+                        raise
                     reason = verdict.reason or "dynamic_filter"
                     dropped_count += 1
                     drop_reasons[reason] += 1
                 else:
+                    budget.accept()
                     groups.append(group)
                     if isinstance(group, RolloutGroupRef) and group.receipt:
                         self.collecting.add(group.receipt.position)
@@ -281,11 +302,13 @@ class _GenerationActor:
     def dataset_size(self):
         return len(self.data_source)
 
-    async def start(self, rollout_id):
-        future = asyncio.run_coroutine_threadsafe(self._start(rollout_id), get_async_loop().loop)
+    async def start(self, rollout_id, run_version=None):
+        future = asyncio.run_coroutine_threadsafe(self._start(rollout_id, run_version), get_async_loop().loop)
         await asyncio.wrap_future(future)
 
-    async def _start(self, rollout_id):
+    async def _start(self, rollout_id, run_version=None):
+        if run_version is not None:
+            self.args.rollout_environment_run_version = run_version
         self.rollout_id = rollout_id
         self.running = True
         if self.producer is None or self.producer.done():
@@ -332,7 +355,11 @@ class _GenerationActor:
             while self.running or group is not None:
                 output = await self._generate_group(self.rollout_id, group)
                 group = None
-                if output is not None:  # Aborted groups have been returned to the durable queue.
+                # An interrupted group is already back in the durable queue.
+                # Notify the collector so persistent requeues exhaust its budget.
+                if output is None and self.running:
+                    output = (None, DynamicFilterOutput(False, "interrupted"))
+                if output is not None:
                     await self.outputs.put(output)
                 del output
 
@@ -386,7 +413,7 @@ class _GenerationActor:
             retry_group = [sample if isinstance(sample, list) else copy.deepcopy(sample) for sample in group]
             with rollout_context(rollout_id):
                 group = await generate_and_rm_group(self.args, group, self.state.sampling_params.copy())
-            if any(sample.status in (Sample.Status.ABORTED, Sample.Status.PENDING) for sample in iter_samples(group)):
+            if should_requeue_interrupted_group(group):
                 # Preserve successful trajectories while restarting only the
                 # interrupted agent sessions from their original inputs.
                 await self._rebuffer(prepare_retry_group(retry_group, group))

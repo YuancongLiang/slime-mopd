@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import uuid
 from argparse import Namespace
 from collections.abc import Awaitable, Callable
@@ -15,8 +16,10 @@ from tqdm import tqdm
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle, get_live_router_workers
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_function, trace_span
+from slime.rollout.agentic import prepare_memory
 from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
+from slime.rollout.retry import ResamplingBudget, invalid_reason
 from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import AsyncPacer, run
 from slime.utils.data import Dataset
@@ -149,6 +152,7 @@ class GenerateState(metaclass=SingletonMeta):
                         group,
                         sampling_params=self.sampling_params.copy(),
                         evaluation=False,
+                        memory_prepared=True,
                     )
                 )
             )
@@ -360,17 +364,21 @@ async def generate_and_rm(
 
     if isinstance(sample, list):
         samples = sample
-        if any(sample.status == Sample.Status.ABORTED for sample in samples):
+        if any(invalid_reason(segment) for segment in samples):
             return samples
 
         samples_need_reward = [sample for sample in samples if sample.reward is None]
+        if not samples_need_reward:
+            return samples
         with trace_span(samples_need_reward, "reward_model"):
             rewards = await batched_async_rm(args, samples_need_reward)
-        for sample, reward in zip(samples_need_reward, rewards, strict=False):
+        if len(rewards) != len(samples_need_reward):
+            raise ValueError("Reward count does not match the number of unscored samples")
+        for sample, reward in zip(samples_need_reward, rewards, strict=True):
             sample.reward = reward
         return samples
     else:
-        if sample.status == Sample.Status.ABORTED:
+        if invalid_reason(sample):
             return sample
         # Some custom generate paths may have already filled the reward.
         if sample.reward is None:
@@ -383,10 +391,15 @@ async def generate_and_rm(
 @trace_function(
     "generate_and_rm_group",
     target="group",
-    attrs_getter=lambda args, group, sampling_params, evaluation=False: {"group_size": len(group)},
+    attrs_getter=lambda args, group, sampling_params, evaluation=False, **kwargs: {"group_size": len(group)},
 )
 async def generate_and_rm_group(
-    args: Namespace, group: list[Sample | list[Sample]], sampling_params: dict[str, Any], evaluation: bool = False
+    args: Namespace,
+    group: list[Sample | list[Sample]],
+    sampling_params: dict[str, Any],
+    evaluation: bool = False,
+    *,
+    memory_prepared: bool = False,
 ) -> list[Sample | list[Sample]]:
     # ``generate_and_rm`` may return either a ``Sample`` or a ``list[Sample]``
     # depending on whether the ``--custom-generate-function-path`` callable
@@ -399,6 +412,11 @@ async def generate_and_rm_group(
 
     if state.aborted:
         return group
+
+    # The synchronous collector prepares the whole batch at once. Independent
+    # async workers receive a single group and prepare it before adding seeds.
+    if not memory_prepared:
+        await prepare_memory(args, group, sampling_params, evaluation=evaluation)
 
     # Retried groups can retain completed segmented trajectories. Their tokens,
     # rewards, masks, sessions, and weight versions must survive unchanged.
@@ -424,7 +442,7 @@ async def generate_and_rm_group(
             current_sampling_params["sampling_seed"] = seed
         tasks[idx] = asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
 
-    results = await asyncio.gather(*tasks.values())
+    results = await _gather_tasks(list(tasks.values()))
     group = list(group)
     for idx, result in zip(tasks, results, strict=True):
         group[idx] = result
@@ -433,10 +451,21 @@ async def generate_and_rm_group(
     if not state.aborted and args.group_rm:
         with trace_span(group, "group_reward_model"):
             rewards = await batched_async_rm(args, group)
-        for sample, reward in zip(group, rewards, strict=False):
+        for sample, reward in zip(group, rewards, strict=True):
             sample.reward = reward
 
     return group
+
+
+async def _gather_tasks(tasks):
+    """Keep input order and drain siblings before propagating a failed attempt."""
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
@@ -525,71 +554,87 @@ async def generate_rollout_async(
     # Preserve those objects until it runs; otherwise keep only stored refs.
     keep_all_samples = args.rollout_all_samples_process_path is not None
     do_print = True
+    # Evaluation may have initialized the singleton with a copy of the args
+    # (including an older publication ID and different RM settings).
+    state.args = args
+    initial = max(target_data_size, args.over_sampling_batch_size)
+    budget = ResamplingBudget(args, rollout_id, initial_surplus=initial - target_data_size)
+    available = initial + budget.max_extra
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc="Rollout generation")
-    while len(data) < target_data_size:
-        while state.remaining_batch_size < target_data_size:
-            # get samples from the buffer and submit the generation requests.
-            if hasattr(reader, "get_samples_async"):
-                samples = await reader.get_samples_async(args.over_sampling_batch_size)
-            else:
-                samples = data_source(args.over_sampling_batch_size)
-            state.submit_generate_tasks(samples)
-
-        # wait for the generation to finish
-        done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            group: list[Sample] = task.result()
-
-            if do_print:
-                sample = group[0][0] if isinstance(group[0], list) else group[0]
-                logger.info(
-                    f"First rollout sample: {[str(sample.prompt) + sample.response]}, label: {str(sample.label)[:100]}, reward: {sample.reward}",
+    try:
+        while len(data) < target_data_size:
+            while state.remaining_batch_size < target_data_size:
+                count = min(args.over_sampling_batch_size, available)
+                if count <= 0:
+                    budget.exhausted("total resampling")
+                if hasattr(reader, "get_samples_async"):
+                    samples = await reader.get_samples_async(count)
+                else:
+                    samples = data_source(count)
+                if not samples:
+                    budget.exhausted("empty data source")
+                if len(samples) > count:
+                    raise ValueError(f"Data source returned {len(samples)} groups for a request of {count}")
+                available -= len(samples)
+                await prepare_memory(
+                    args, (s for group in samples if group for s in group), getattr(state, "sampling_params", {})
                 )
-                do_print = False
+                state.submit_generate_tasks(samples)
 
-            assert len(group) == args.n_samples_per_prompt
-            if keep_all_samples:
-                all_data.append(group)
+            # Leave unprocessed tasks in pendings so exceptions cannot orphan them.
+            done, _ = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                state.pendings.remove(task)
+                group = task.result()
+                if len(group) != args.n_samples_per_prompt:
+                    raise ValueError(f"Expected {args.n_samples_per_prompt} attempts, got {len(group)}")
+                if keep_all_samples:
+                    all_data.append(group)
 
-            dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
-            metric_gatherer.on_group_completed(dynamic_filter_output)
-            if should_drop_dynamic_filter_output(
-                dynamic_filter_output,
-                remaining_batch_size=state.remaining_batch_size,
-                target_data_size=target_data_size,
-            ):
-                if not keep_all_samples:
-                    await asyncio.to_thread(
-                        discard_rollout_group,
-                        group,
-                        args,
-                        dynamic_filter_output.reason or "dynamic_filter",
-                        controller=controller,
-                    )
-                metric_gatherer.on_dynamic_filter_drop(reason=dynamic_filter_output.reason)
-                state.remaining_batch_size -= 1
-                continue
+                verdict = call_dynamic_filter(dynamic_filter, args, group)
+                metric_gatherer.on_group_completed(verdict)
+                if should_drop_dynamic_filter_output(
+                    verdict, remaining_batch_size=state.remaining_batch_size, target_data_size=target_data_size
+                ):
+                    if not keep_all_samples:
+                        await asyncio.to_thread(
+                            discard_rollout_group,
+                            group,
+                            args,
+                            verdict.reason or "dynamic_filter",
+                            controller=controller,
+                        )
+                    metric_gatherer.on_dynamic_filter_drop(reason=verdict.reason)
+                    state.remaining_batch_size -= 1
+                    if len(data) < target_data_size:
+                        budget.reject(verdict)
+                    continue
 
-            # add the samples to the data
-            # NOTE: here we have not stored all the unused samples back to the data buffer.
-            if len(data) < target_data_size:
-                sample = group[0][0] if isinstance(group[0], list) else group[0]
-                if args.rollout_data_transport == "straw" and not keep_all_samples:
-                    group = await publish_rollout_async(group, args, rollout_id, group=True, controller=controller)
-                data.append(group)
-                pbar.update(args.n_samples_per_prompt)
+                if len(data) < target_data_size:
+                    budget.accept()
+                    sample = group[0][0] if isinstance(group[0], list) else group[0]
+                    if do_print:
+                        logger.info("First accepted rollout group: index=%s reward=%s", sample.index, sample.reward)
+                        do_print = False
+                    if args.rollout_data_transport == "straw" and not keep_all_samples:
+                        group = await publish_rollout_async(group, args, rollout_id, group=True, controller=controller)
+                    data.append(group)
+                    pbar.update(args.n_samples_per_prompt)
 
-    pbar.close()
-    logger.info(
-        f"Finish rollout: {[str(sample.prompt) + sample.response]}, label: {str(sample.label)[:100]}, reward: {sample.reward}",
-    )
-
-    # there are still some unfinished requests, abort them
-    aborted_samples = await abort(args, rollout_id)
+        aborted_samples = await abort(args, rollout_id)
+    except BaseException:
+        # A failed rollout has no partially accepted batch to resume. Do not
+        # wait for a new server request when a service is already unavailable.
+        state.aborted = True
+        for task in state.pendings:
+            task.cancel()
+        await asyncio.gather(*state.pendings, return_exceptions=True)
+        raise
+    finally:
+        pbar.close()
+        state.reset()
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
-    # reset the global state to prevent effects on the next rollout or eval.
-    state.reset()
     if keep_all_samples:
         data.sort(key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
         all_data.sort(key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
@@ -617,22 +662,52 @@ async def generate_rollout_async(
 EVAL_PROMPT_DATASET = {}
 
 
-async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[dict[str, dict[str, list[Any]]], list[list[Sample]]]:
+async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     assert not args.group_rm, "Group RM is not supported for eval rollout"
 
     coros = []
     for dataset_cfg in getattr(args, "eval_datasets", []) or []:
         coros.append(eval_rollout_single_dataset(args, rollout_id, dataset_cfg))
-    results_list = await asyncio.gather(*coros)
+    results_list = await _gather_tasks([asyncio.create_task(coro) for coro in coros])
     results = {}
     for r in results_list:
         results.update(r)
     return RolloutFnEvalOutput(data=results), []
 
 
+def _eval_attempt(result, index, group_index, reward_key):
+    """One result per original call, independent of IDs supplied by a generator."""
+    segments = result if isinstance(result, list) else [result]
+    if not segments:
+        raise ValueError(f"Empty evaluation attempt {index}")
+    for position, segment in enumerate(segments):
+        if reason := invalid_reason(segment, reward_key):
+            raise ValueError(
+                f"Invalid evaluation attempt {index}: {reason}, {(segment.metadata or {}).get('rollout_record')}"
+            )
+        value = segment.reward
+        if reward_key:
+            value = value.get(reward_key) if isinstance(value, dict) else None
+        if value is None or not isinstance(value, (int, float, np.number)) or not math.isfinite(value):
+            raise ValueError(f"Invalid reward for evaluation attempt {index}")
+        if position == 0:
+            reward = value
+        elif value != reward:
+            raise ValueError(f"Inconsistent segment rewards in evaluation attempt {index}")
+    sample = copy.copy(segments[-1])
+    sample.index, sample.group_index = index, group_index
+    if isinstance(result, list):
+        sample.metadata = dict(sample.metadata or {})
+        sample.metadata.setdefault("episode_segments", len(segments))
+        sample.metadata.setdefault("episode_output_tokens", sum(s.response_length for s in segments))
+        if any(s.status == Sample.Status.TRUNCATED for s in segments):
+            sample.status = Sample.Status.TRUNCATED
+    return sample
+
+
 async def eval_rollout_single_dataset(
     args: Namespace, rollout_id: int, dataset_cfg: EvalDatasetConfig
-) -> dict[str, dict[str, list[Any]]]:
+) -> dict[str, dict[str, Any]]:
     """An example to implement the eval_rollout function for an rule based rm rollout generation.
 
     Args:
@@ -709,58 +784,36 @@ async def eval_rollout_single_dataset(
     if min_new_tokens is not None:
         base_sampling_params["min_new_tokens"] = min_new_tokens
 
-    tasks = []
-    # do multiple samples for eval prompts
-    sample_index = 0
-    for _i, prompt_sample in enumerate(dataset.samples):
-        for j in range(dataset_cfg.n_samples_per_eval_prompt):
-            # use the same prompt for multiple samples
+    attempts = []
+    k = dataset_cfg.n_samples_per_eval_prompt
+    if not isinstance(k, int) or k < 1:
+        raise ValueError("n_samples_per_eval_prompt must be positive")
+    for group_index, prompt_sample in enumerate(dataset.samples):
+        for _ in range(k):
             sample = copy.deepcopy(prompt_sample)
-            sample.index = sample_index
-            sample_index += 1
+            sample.index = len(attempts)
+            sample.group_index = group_index
             sample.metadata = dataset_cfg.inject_metadata(getattr(sample, "metadata", None))
             sample.custom_rm_path = dataset_cfg.custom_rm_path
             sample.generate_function_path = getattr(dataset_cfg, "custom_generate_function_path", None)
-            sampling_params = base_sampling_params
-            if getattr(args, "sglang_enable_deterministic_inference", False):
-                sampling_params = base_sampling_params.copy()
-                sampling_params["sampling_seed"] = args.rollout_seed + j
-            tasks.append(
-                asyncio.create_task(
-                    generate_and_rm(
-                        args,
-                        sample,
-                        sampling_params=sampling_params,
-                        evaluation=True,
-                    )
-                )
-            )
-
-    data = []
-    do_print = True
-    pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
-    for coro in asyncio.as_completed(tasks):
-        sample = await coro
-        if do_print:
-            logged_sample = sample[0] if isinstance(sample, list) else sample
-            logger.info(
-                "eval_rollout_single_dataset example data: "
-                f"{[str(logged_sample.prompt) + logged_sample.response]} "
-                f"reward={logged_sample.reward}"
-            )
-            do_print = False
-        if isinstance(sample, list):
-            data.extend(sample)
-        else:
-            data.append(sample)
-        pbar.update(1)
-    pbar.close()
-
-    data.sort(key=lambda sample: sample.index)
-
+            attempts.append(sample)
+    await prepare_memory(args, attempts, base_sampling_params, evaluation=True)
     reward_key = args.eval_reward_key or args.reward_key
+
+    async def evaluate(index, sample):
+        params = base_sampling_params.copy()
+        if getattr(args, "sglang_enable_deterministic_inference", False):
+            params["sampling_seed"] = args.rollout_seed + index % k
+        result = await generate_and_rm(args, sample, sampling_params=params, evaluation=True)
+        attempt = _eval_attempt(result, index, index // k, reward_key)
+        pbar.update(1)
+        return attempt
+
+    with tqdm(total=len(attempts), desc=f"Eval {dataset_cfg.name}") as pbar:
+        data = await _gather_tasks([asyncio.create_task(evaluate(i, sample)) for i, sample in enumerate(attempts)])
     return {
         dataset_cfg.name: {
+            "n_samples_per_eval_prompt": k,
             "rewards": [sample.reward if not reward_key else sample.reward[reward_key] for sample in data],
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in data],
             "samples": data,

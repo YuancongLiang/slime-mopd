@@ -101,10 +101,14 @@ async def batched_async_rm(
     samples: list[Sample],
     **kwargs,
 ) -> list[int | float]:
+    if not samples:
+        return []
     if args.custom_rm_path is not None:
         # Ensure the custom reward function is implemented in batch mode
         rm_function = load_function(args.custom_rm_path)
-        return await rm_function(args, samples, **kwargs)
-    tasks = [async_rm(args, sample, **kwargs) for sample in samples]
-    rewards = await asyncio.gather(*tasks)
+        rewards = await rm_function(args, samples, **kwargs)
+    else:
+        rewards = await asyncio.gather(*(async_rm(args, sample, **kwargs) for sample in samples))
+    if not isinstance(rewards, (list, tuple)) or len(rewards) != len(samples):
+        raise ValueError(f"Expected one reward per sample for a batch of {len(samples)}")
     return rewards

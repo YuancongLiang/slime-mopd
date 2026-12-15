@@ -1,6 +1,9 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
+from slime.rollout.base_types import iter_samples
+from slime.rollout.retry import invalid_reason
+
 
 @dataclass
 class DynamicFilterOutput:
@@ -12,6 +15,8 @@ class DynamicFilterOutput:
     # Sum and count of trajectory rewards before the hook runs. Carry only
     # these scalars back from workers, including when rejected data is released.
     raw_reward_stats: tuple[float, int] | None = None
+    # One failure per rejected attempt, even when it produced several segments.
+    failures: tuple[tuple[str, str | None], ...] = ()
 
 
 def should_drop_dynamic_filter_output(
@@ -28,6 +33,19 @@ def should_drop_dynamic_filter_output(
 
 
 def call_dynamic_filter(fn, args, samples, **kwargs):
+    # Never let placeholder rewards enter statistics or an insufficient-data fallback.
+    if not samples:
+        return DynamicFilterOutput(False, "empty_group")
+    failures = []
+    for attempt in samples:
+        if isinstance(attempt, list) and not attempt:
+            failures.append(("empty_attempt", None))
+        for sample in iter_samples(attempt):
+            if reason := invalid_reason(sample, getattr(args, "reward_key", None)):
+                failures.append((reason, (sample.metadata or {}).get("rollout_record")))
+                break
+    if failures:
+        return DynamicFilterOutput(False, failures[0][0], failures=tuple(failures))
     reward_stats = None
     if fn is not None or getattr(args, "rollout_sample_filter_path", None) is not None:
         # Context-window segments share one outcome; count the terminal reward

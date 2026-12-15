@@ -1,3 +1,4 @@
+import copy
 import logging
 from typing import Any
 
@@ -44,7 +45,9 @@ _SGLANG_DECODE_PERF_FIELDS = (
 
 
 def compute_metrics_from_samples(args, samples):
-    response_lengths = [sample.effective_response_length for sample in samples]
+    response_lengths = [
+        (sample.metadata or {}).get("episode_output_tokens", sample.effective_response_length) for sample in samples
+    ]
 
     log_dict = {}
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
@@ -244,6 +247,9 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             return
 
     log_dict = extra_metrics or {}
+    if getattr(args, "eval_reward_key", None):
+        args = copy.copy(args)
+        args.reward_key = args.eval_reward_key
     for key in data.keys():
         rewards = data[key]["rewards"]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
@@ -256,7 +262,8 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             log_dict |= dict_add_prefix(
                 compute_pass_rate(
                     flat_rewards=rewards,
-                    group_size=args.n_samples_per_eval_prompt,
+                    group_size=data[key].get("n_samples_per_eval_prompt") or args.n_samples_per_eval_prompt,
+                    include_full_group=True,
                 ),
                 f"eval/{key}-",
             )

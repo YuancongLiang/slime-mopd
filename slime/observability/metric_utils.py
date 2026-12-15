@@ -15,14 +15,18 @@ def compute_pass_rate(
     flat_rewards: list[float],
     group_size: int,
     num_groups: int | None = None,
+    *,
+    include_full_group: bool = False,
 ):
-    if group_size == 1:
+    if group_size == 1 and not include_full_group:
         return {}
 
     if num_groups is None:
         num_groups = len(flat_rewards) // group_size
 
     pass_rate_name_list = [2**i for i in range(int(math.log2(group_size)) + 1)]
+    if include_full_group and pass_rate_name_list[-1] != group_size:
+        pass_rate_name_list.append(group_size)
 
     assert len(flat_rewards) == num_groups * group_size, f"{len(flat_rewards)=} {num_groups=} {group_size=}"
     rewards_of_group = np.array(flat_rewards).reshape(num_groups, group_size)

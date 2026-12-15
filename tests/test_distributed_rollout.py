@@ -760,6 +760,9 @@ def test_rejected_groups_are_released_while_filling_batch(scheduler_factory, mon
         return index < 512
 
     scheduler, _, _ = scheduler_factory(1, [1], reject=reject)
+    # This stress test intentionally drops 512 groups before the first success.
+    scheduler.args.rollout_max_consecutive_failures = 513
+    scheduler.args.rollout_max_resample_groups = 512
     get = ray.get
 
     def record(ref):
@@ -2880,6 +2883,31 @@ def test_unusable_snapshot_resumes_dataset_cursor(source_factory, tmp_path, capl
     finally:
         reader.close()
         restored.close()
+
+
+def test_scheduler_stops_replacing_failed_groups(scheduler_factory):
+    scheduler, _, _ = scheduler_factory(1, [1], reject=lambda _: True)
+    scheduler.args.rollout_max_consecutive_failures = 3
+    scheduler.args.rollout_environment_run_version = "published"
+    worker = scheduler.workers[0].actor
+    worker.args = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="consecutive failures.*'test': 3"):
+        scheduler.generate(0, prefetch=1)
+    assert worker.args.rollout_environment_run_version == "published"
+    assert scheduler.paused and scheduler.demand == 0
+
+
+def test_scheduler_counts_persistent_requeues(scheduler_factory):
+    scheduler, _, _ = scheduler_factory(1, [1])
+    scheduler.args.rollout_max_consecutive_failures = 3
+
+    async def interrupted(rollout_id, group=None):
+        return None
+
+    scheduler.workers[0].actor._generate_group = interrupted
+    with pytest.raises(RuntimeError, match="consecutive failures.*'interrupted': 3"):
+        scheduler.generate(0, prefetch=1)
+    assert scheduler.paused and not scheduler.demand
 
 
 if __name__ == "__main__":

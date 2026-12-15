@@ -20,6 +20,8 @@ from slime.observability.rollout_data_utils import (
     tensorize_rollout_data_for_training,
     validate_rollout_routed_experts_for_replay,
 )
+from slime.rollout.base_types import iter_samples
+from slime.rollout.retry import invalid_reason
 from slime.utils.data import get_source
 from slime.utils.dp_schedule import build_dp_schedule
 from slime.utils.misc import Box, load_function
@@ -266,6 +268,14 @@ class BatchBuilder:
         """
         Convert inference generated samples to training data.
         """
+        # Custom generators, replay and batch hooks can bypass group admission.
+        # Fail closed before any reward hook or conversion can normalize a placeholder.
+        for sample in iter_samples(samples):
+            if reason := invalid_reason(sample, getattr(self.args, "reward_key", None)):
+                raise ValueError(
+                    f"invalid_rollout_before_normalization: group={sample.group_index} sample={sample.index} "
+                    f"reason={reason} evidence={(sample.metadata or {}).get('rollout_record')}"
+                )
         if self.custom_convert_samples_to_train_data_func is not None:
             return self.custom_convert_samples_to_train_data_func(self.args, samples)
 
@@ -307,8 +317,6 @@ class BatchBuilder:
             assert (
                 len(sample.loss_mask) == sample.response_length
             ), f"loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
-            if sample.remove_sample:
-                sample.loss_mask = [0] * sample.response_length
             loss_masks.append(sample.loss_mask)
         train_data["loss_masks"] = loss_masks
 

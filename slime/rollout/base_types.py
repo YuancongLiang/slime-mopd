@@ -104,6 +104,17 @@ def iter_samples(value):
             yield from iter_samples(child)
 
 
+def should_requeue_interrupted_group(group):
+    """Retry policy interruptions. Send marked environment failures to the batch filter."""
+    interrupted = False
+    for sample in iter_samples(group):
+        if sample.status == Sample.Status.FAILED or sample.remove_sample or (sample.metadata or {}).get("rollout_error"):
+            return False
+        if sample.status in (Sample.Status.ABORTED, Sample.Status.PENDING):
+            interrupted = True
+    return interrupted
+
+
 def prepare_retry_group(inputs, results):
     """Keep finished trajectories; restart interrupted fan-outs from their inputs.
 

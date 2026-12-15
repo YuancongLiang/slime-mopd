@@ -188,17 +188,19 @@ class RayTrainGroup:
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
-        if not self._full_disk_weight_update_enabled():
-            ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
-            return
-
-        weight_version = self._disk_weight_version + 1
-        disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
+        disk = self._full_disk_weight_update_enabled()
         ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
-        self._disk_weight_version = weight_version
-        if self._release_train_enabled():
-            self.release()
-        self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+        if disk:
+            self._disk_weight_version += 1
+            disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{self._disk_weight_version:06d}"
+            if self._release_train_enabled():
+                self.release()
+            self._reload_rollout_weights_from_disk(disk_weight_dir, str(self._disk_weight_version))
+
+        # On startup and recovery this must precede training_ready, and on
+        # later publications it must precede resuming generation or evaluation.
+        if self.role == "actor" and self._rollout_manager is not None:
+            ray.get(self._rollout_manager.weights_published.remote())
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])

@@ -490,6 +490,18 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-max-consecutive-failures",
+                type=int,
+                default=32,
+                help="Stop a rollout batch after this many consecutive rejected prompt groups.",
+            )
+            parser.add_argument(
+                "--rollout-max-resample-groups",
+                type=int,
+                default=None,
+                help="Maximum extra groups after initial sampling. Defaults to max(64, 8 * rollout_batch_size).",
+            )
+            parser.add_argument(
                 "--dynamic-sampling-filter-path",
                 type=str,
                 default=None,
@@ -1573,8 +1585,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "Path to the rollout sample filter function. "
                     "This function determines whether a sample will participate in loss calculation. "
                     "The function should take args and samples (list[Sample]) as input, and return None. "
-                    "Please directly modify the remove_sample attribute of Sample. "
-                    "Note: This attribute does not determine whether the sample participates in advantage normalization."
+                    "Use the dynamic filter for group replacement. Conversion rejects remove_sample before normalization. "
+                    "Set loss_mask directly to mask tokens of an otherwise valid sample."
                 ),
             )
             parser.add_argument(

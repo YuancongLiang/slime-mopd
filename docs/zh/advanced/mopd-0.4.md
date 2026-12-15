@@ -10,6 +10,19 @@
 - [Coding Agent 示例](../../../examples/coding_agent_rl/README.md)保留 0.4 的异步入口。此次迁入的同步脚本包括 2B、27B、35B 的单机入口，支持按轨迹处理最终奖励。只校验配置时使用 `VALIDATE_ONLY=1`。
 - 外部交互环境沿用 `--custom-generate-function-path rollout_environment.slime.generate`。让 driver 和 Ray worker 都能导入外部包。普通 GRPO 可使用 `rollout_environment.slime_rewards.post_process_rewards`。纯 MOPD 使用自带的教师提交 hook。Harbor 同步模式配置 `sync_policy_binding: true`、`prefetch_rollouts: false`，部署端使用 `policy_binding=slime_sync`、`llm_url=managed`。训练前后确认引擎、地址和实际发布版本。详细配置见相邻项目的 `docs/HARBOR.md` 和 `docs/MIXED_ROLLOUT.md`，其中旧版 Slime 路径需换成此仓库。
 
+## 交互训练与补采上限
+
+使用环境 0.4.1 时，给 Slime 配置 `--dynamic-sampling-filter-path rollout_environment.supervision.keep_trainable_group`。环境会将可补采的服务故障标为无效尝试并写入 `metadata.rollout_record`。未配置过滤器时，环境会直接抛出故障。配置错误和权重不匹配也应立即处理。
+
+- Slime 对每个训练段执行教师 hook，任务 RM 只处理缺分的样本。业务零分和正常截断有效。无效尝试会使整个 prompt 组失效，无法通过动态过滤器的样本不足回退。自定义转换、回放或末端过滤器遗留的无效样本会在归一化前报错。仅需屏蔽有效样本的 token 时设置 `loss_mask`。
+- `--rollout-max-consecutive-failures` 默认 32。当前批次连续拒绝达到该组数即报错，接受一组后连续计数清零。动态过滤器主动拒绝的组也计入预算。
+- `--rollout-max-resample-groups` 默认为 `max(64, 8 * rollout_batch_size)`，设为 0 可禁止额外补采。同步采样首先允许 `over_sampling_batch_size` 组，之后每次请求都受剩余组数限制。全异步采样按当前批次被剔除并需替换的组数计算。正常运行期间反复以 `ABORTED` 或 `PENDING` 回队的组也会消耗预算，暂停采样时回队的组保留续采资格。单次模型请求、裁判请求和队列读取仍使用各后端的超时设置。
+- 预算耗尽会报出 rollout 编号、连续及累计拒绝组数、各原因计数和每种原因最近可用的证据路径。同一无效尝试的多段只记一次。
+- 每次权重发布成功后，含断点恢复，管理器都会更新 `rollout_environment_run_version`。训练和评估先为 BFCL memory 准备前置记忆，再分配候选种子。前置对话不计入训练段。直接调用采样函数的独立程序需在每次发布后自行传入新版本。
+- 评估按原始尝试计分。在同一尝试中，所有段的评估分必须一致。每个数据集用自身的 `n_samples_per_eval_prompt` 计算 pass@k。总输出长度优先读取 `metadata.episode_output_tokens`。
+
+可用 `python -m pytest -q tests/test_interactive_rollout.py` 运行 CPU 回归。若设置 `SLIME_TEST_BFCL_RELEASE` 指向具备 BFCL 依赖索引的发布目录，还会运行真实 KV 记忆沙盒用例。设置 `SLIME_INTERACTIVE_TEST_DEVICE=cuda` 后，`test_interactive_full_vocab_update` 会在单卡执行一次小规模全词表蒸馏更新。
+
 ## A100 上的本地环境
 
 在本机从仓库根目录执行以下命令。交互项目位于相邻目录时加上对应的 Python 路径。
@@ -68,7 +81,7 @@ torchrun --standalone --nproc-per-node=4 -m slime.opd.benchmark \
 python -m pytest -q tests/test_full_vocab_opd.py tests/test_opd*.py
 ```
 
-本机 `local/verification-mopd/` 保留了原始测量、基线对照脚本、FA2 构建材料及外部项目测试适配补丁。此目录不随 Git 分发。`compare_tp.sh` 从合并提交导出基线，无需切换工作树。`chunk_sweep.py` 使用上述四卡设置。
+本机 `local/verification-mopd/` 保留了原始测量、基线对照脚本、FA2 构建材料及验证脚本。环境 0.4.1 直接运行同级仓库的原始测试。此目录不随 Git 分发。`compare_tp.sh` 从合并提交导出基线，无需切换工作树。`chunk_sweep.py` 使用上述四卡设置。
 
 ```bash
 bash local/verification-mopd/compare_tp.sh
