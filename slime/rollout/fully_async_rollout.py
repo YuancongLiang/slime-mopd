@@ -38,6 +38,7 @@ import queue
 import threading
 import time
 
+from slime.data.data_source import RolloutDataSource, RolloutDataSourceWithBuffer
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.rollout.base_types import (
     RolloutFnTrainOutput,
@@ -216,6 +217,16 @@ class AsyncRolloutWorker:
                 ):
                     groups = self.data_buffer.get_samples(1)
                     if not groups:
+                        # A custom stream can be temporarily empty. A filtered
+                        # static dataset cannot produce more prompts on a poll.
+                        if (
+                            type(self.data_buffer) in (RolloutDataSource, RolloutDataSourceWithBuffer)
+                            and self.data_buffer.dataset is not None
+                            and not len(self.data_buffer)
+                            and not active_tasks
+                            and self.output_queue.empty()
+                        ):
+                            raise ValueError("Rollout dataset is empty after filtering")
                         break
                     for group in groups:
                         gid = gid_counter

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 
+from slime.data.rewind import normalize_unweighted_cursor
 from slime.rollout.base_types import iter_samples
 from slime.utils.data import Dataset
 from slime.utils.misc import load_function
@@ -117,17 +118,18 @@ class RolloutDataSource(DataSource):
             self.sample_offset += num_samples
             self.epoch_id = self.sample_offset // len(self.dataset)
         elif self.dataset is not None:
-            if self.sample_offset + num_samples <= len(self.dataset):
-                prompt_samples = self.dataset.samples[self.sample_offset : self.sample_offset + num_samples]
-                self.sample_offset += num_samples
-            else:
-                prompt_samples = self.dataset.samples[self.sample_offset :]
-                num_samples -= len(prompt_samples)
-                self.epoch_id += 1
-                if self.args.rollout_shuffle:
-                    self.dataset.shuffle(self.epoch_id)
-                prompt_samples += self.dataset.samples[:num_samples]
-                self.sample_offset = num_samples
+            # A request can span several epochs of a small interactive dataset.
+            size = len(self.dataset)
+            prompt_samples = []
+            while size and len(prompt_samples) < num_samples:
+                if self.sample_offset >= size:
+                    self.epoch_id += 1
+                    if self.args.rollout_shuffle:
+                        self.dataset.shuffle(self.epoch_id)
+                    self.sample_offset = 0
+                end = min(size, self.sample_offset + num_samples - len(prompt_samples))
+                prompt_samples.extend(self.dataset.samples[self.sample_offset : end])
+                self.sample_offset = end
         else:
             prompt_samples = [Sample() for _ in range(num_samples)]
 
@@ -177,13 +179,16 @@ class RolloutDataSource(DataSource):
     def load_state_dict(self, state):
         if self.opd_sampler is not None and "opd_sampler" not in state:
             raise ValueError("Checkpoint has no OPD sampler state")
+        if self.opd_sampler is None:
+            if "opd_sampler" in state or "opd_cursor_identity" in state:
+                raise ValueError("Cannot restore an OPD sampler into an unweighted dataset")
+            if self.dataset is not None and "sample_offset" in state:
+                state = normalize_unweighted_cursor(state, len(self.dataset))
         for name, value in state.items():
             if name == "opd_sampler":
-                if self.opd_sampler is None:
-                    raise ValueError("Cannot restore an OPD sampler into an unweighted dataset")
                 self.opd_sampler.load_state_dict(value)
             elif name == "opd_cursor_identity":
-                if self.opd_sampler is None or value != self.opd_sampler.cursor_identity:
+                if value != self.opd_sampler.cursor_identity:
                     raise ValueError("OPD sampler config/dataset changed")
             elif name == "opd_buffer":
                 # v0.3.2 serialized buffered samples as plain dictionaries.

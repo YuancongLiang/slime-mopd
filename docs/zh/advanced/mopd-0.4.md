@@ -10,6 +10,14 @@
 - [Coding Agent 示例](../../../examples/coding_agent_rl/README.md)保留 0.4 的异步入口。此次迁入的同步脚本包括 2B、27B、35B 的单机入口，支持按轨迹处理最终奖励。只校验配置时使用 `VALIDATE_ONLY=1`。
 - 外部交互环境沿用 `--custom-generate-function-path rollout_environment.slime.generate`。让 driver 和 Ray worker 都能导入外部包。普通 GRPO 可使用 `rollout_environment.slime_rewards.post_process_rewards`。纯 MOPD 使用自带的教师提交 hook。Harbor 同步模式配置 `sync_policy_binding: true`、`prefetch_rollouts: false`，部署端使用 `policy_binding=slime_sync`、`llm_url=managed`。训练前后确认引擎、地址和实际发布版本。详细配置见相邻项目的 `docs/HARBOR.md` 和 `docs/MIXED_ROLLOUT.md`，其中旧版 Slime 路径需换成此仓库。
 
+## 小数据集跨轮采样
+
+默认非加权数据源支持一次取样跨过多轮。`--rollout-batch-size` 和 `--over-sampling-batch-size` 都按题组计数，仍需满足后者不小于前者。以 99 条训练题为例，从头请求 256 组会读完两轮，再取下一轮的 58 组。开启 `--rollout-shuffle` 时，每轮都按种子和轮次重排。重复抽到同一道题会获得新的组编号和样本编号，`--n-samples-per-prompt` 决定每组生成几次。
+
+仅指定 `--num-epoch` 时，非空非加权数据集每个计划训练轮次的 rollout 数为 `max(1, dataset_size // rollout_batch_size)`。若批量超过数据集大小，一次 rollout 就可能多次遍历数据。需要准确控制训练批次数时，请指定 `--num-rollout`。
+
+旧版在一次请求跨越多轮时可能把请求的剩余数量写成游标。恢复时，若已发题组数恰好等于 `(epoch_id + 1) * dataset_size`，会将越界游标修正到该轮末尾并记录警告。下一次从新一轮首题开始。无法核实的越界游标会被拒绝，Straw 仍保留原有的检查点回退机制。OPD 加权采样沿用累计抽取次数和独立的领域采样器状态。
+
 ## 交互训练与补采上限
 
 使用环境 0.4.1 时，给 Slime 配置 `--dynamic-sampling-filter-path rollout_environment.supervision.keep_trainable_group`。环境会将可补采的服务故障标为无效尝试并写入 `metadata.rollout_record`。未配置过滤器时，环境会直接抛出故障。配置错误和权重不匹配也应立即处理。

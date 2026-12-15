@@ -324,7 +324,17 @@ class RolloutManager:
         return engines, self.rollout_engine_lock, num_new, gpu_counts, gpu_offsets, parallel_configs
 
     def get_num_rollout_per_epoch(self):
-        return len(self.data_source) // self.args.rollout_batch_size
+        size, batch = len(self.data_source), self.args.rollout_batch_size
+        if 0 < size < batch and not getattr(self.args, "opd_resolved", None):
+            # One full rollout can span multiple passes over a small dataset.
+            logger.warning(
+                "Dataset has %d prompts for a batch of %d groups. Scheduling one full rollout per requested "
+                "epoch. Set --num-rollout to specify the exact number of batches.",
+                size,
+                batch,
+            )
+            return 1
+        return size // batch
 
     def generate_sync_mopd(self, rollout_id, expected_version, evaluation=False):
         from slime.opd.synchronous_policy import run_bound_batch

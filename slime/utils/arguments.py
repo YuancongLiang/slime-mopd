@@ -721,7 +721,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         # data
         def add_data_arguments(parser):
             # dataset
-            # TODO: maybe add an num_epoch and calculate the num_rollout from buffer
             parser.add_argument(
                 "--num-rollout",
                 type=int,
@@ -733,10 +732,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
                 help=(
-                    "Number of epochs for the training. "
-                    "This is used to calculate the number of rollout steps from the dataset size. "
-                    "If set, we will calculate the number of rollout steps as `num_rollout = num_epoch * dataset_size // rollout_batch_size`."
-                    "If both `--num-epoch` and `--num-rollout` are set, `--num-epoch` will be ignored."
+                    "Number of training epochs. Each schedules dataset_size // rollout_batch_size rollouts, "
+                    "with at least one full rollout for a nonempty unweighted dataset. "
+                    "A batch larger than the dataset repeats prompts across epoch boundaries. "
+                    "An explicit --num-rollout takes precedence."
                 ),
             )
 

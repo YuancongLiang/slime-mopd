@@ -321,8 +321,10 @@ def test_failed_initial_refill_does_not_advance_dataset_cursor(source_factory, m
 def test_workers_read_locally_across_epochs_without_duplicate_ids(source_factory):
     first, second = source_factory(0), source_factory(1)
     groups = []
-    for source, count in ((first, 4), (second, 9), (first, 12), (second, 3)):
-        groups.extend(source.get_samples(count))
+    for source, count in ((first, 4), (second, 9), (first, 64), (second, 3)):
+        batch = source.get_samples(count)
+        assert len(batch) == count
+        groups.extend(batch)
     indices = [sample.index for group in groups for sample in group]
     assert len(indices) == len(set(indices))
     for group in groups:
@@ -332,6 +334,22 @@ def test_workers_read_locally_across_epochs_without_duplicate_ids(source_factory
         random.Random(31 + epoch).shuffle(order)
         assert [sample.prompt for sample in group] == [f"prompt-{order[offset]}"] * 2
         assert [sample.index for sample in group] == [2 * position, 2 * position + 1]
+
+
+def test_legacy_queue_refill_preserves_issued_group_ids(source_factory):
+    controller = source_factory.controller
+    # An old 64-group refill on a 7-row dataset issued just 14 groups.
+    cursor = dict(epoch_id=1, sample_offset=57, sample_group_index=14, sample_index=28, metadata={})
+    controller.queue.submit_tasks(
+        "legacy-producer", [], producer_id="dataset", producer_state={"version": 1, "cursor": cursor}
+    )
+    groups = source_factory(0).get_samples(64)
+    assert [group[0].group_index for group in groups] == list(range(14, 78))
+    order = list(range(7))
+    random.Random(31 + 2).shuffle(order)
+    assert groups[0][0].prompt == f"prompt-{order[0]}"
+    saved = controller.queue.producer_state("dataset")["cursor"]
+    assert (saved["epoch_id"], saved["sample_offset"]) == (11, 1)
 
 
 def test_returned_partial_is_available_to_another_reader(source_factory):

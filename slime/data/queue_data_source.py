@@ -38,6 +38,7 @@ from straw.reporting import write_report
 
 from slime.data.checkpoint import RestorePlan, SourceRestore
 from slime.data.data_source import DataSource, RolloutDataSource
+from slime.data.rewind import restore_dataset_cursor
 from slime.data.transport import (
     DiskPayloadRef,
     group_lease,
@@ -201,8 +202,6 @@ class RolloutQueueController:
             if path := self.restore_plan.dataset_cursor:
                 import torch
 
-                from slime.data.rewind import restore_dataset_cursor
-
                 try:
                     state = torch.load(path, map_location="cpu", weights_only=False)
                     restore_dataset_cursor(self.producer, state, shuffle=self.args.rollout_shuffle)
@@ -289,7 +288,7 @@ class RolloutQueueController:
 
     def rewind(self, source_ref=None, reader_id="owner"):
         """Rebuild checkpoint inputs, or resume its dataset cursor when data is lost."""
-        from slime.data.rewind import discard_future, regeneration_groups, restore_dataset_cursor
+        from slime.data.rewind import discard_future, regeneration_groups
         from slime.data.transport import load_rollout_samples
 
         if self.restore_plan.mode not in {"rewind", "empty"}:
@@ -305,8 +304,8 @@ class RolloutQueueController:
                     state = self.codec.load(source_ref)
                     reader = state["reader"].load()
                     pending = reader["pending"].load()
-                    restore_dataset_cursor(producer, pending["producer_cursor"], shuffle=self.args.rollout_shuffle)
-                    cursor = copy.deepcopy(pending["producer_cursor"])
+                    saved = restore_dataset_cursor(producer, pending["producer_cursor"], shuffle=self.args.rollout_shuffle)
+                    cursor = copy.deepcopy(saved)
                     if pending.get("inflight", True):
                         raise ValueError("Checkpoint has unfinished generation tasks")
                     if set(state["consumers"]) - {"fully_async"}:
@@ -498,15 +497,7 @@ class RolloutQueueController:
             # advanced the in-memory source without successfully enqueueing it.
             state = self.queue.producer_state("dataset")
             saved_cursor = state["cursor"] if state else self._initial_cursor
-            if getattr(source, "opd_sampler", None) or "opd_cursor_identity" in saved_cursor:
-                from slime.data.rewind import restore_dataset_cursor
-
-                restore_dataset_cursor(source, saved_cursor, shuffle=self.args.rollout_shuffle)
-            else:
-                for key, value in saved_cursor.items():
-                    setattr(source, key, copy.deepcopy(value))
-                if source.dataset is not None and self.args.rollout_shuffle:
-                    source.dataset.shuffle(source.epoch_id)
+            restore_dataset_cursor(source, saved_cursor, shuffle=self.args.rollout_shuffle)
             start = source.sample_group_index
             # Bounded refill, without unused index reservations held in readers.
             count = min(max(count, 8), 64)

@@ -11,8 +11,32 @@ import tempfile
 from pathlib import Path
 
 
+def normalize_unweighted_cursor(cursor, size):
+    """Repair a legacy short read only when the issued groups prove the boundary."""
+    offset = cursor["sample_offset"]
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Dataset cursor offset must be a nonnegative integer")
+    if offset <= size:
+        return cursor
+
+    # The old two-slice reader saved the requested remainder even when the
+    # second slice returned just one epoch. Only returned groups got IDs.
+    # Taking offset modulo size here would skip unseen prompts on restart.
+    epoch = cursor.get("epoch_id")
+    if not size or type(epoch) is not int or epoch < 1 or cursor.get("sample_group_index") != (epoch + 1) * size:
+        raise ValueError("Dataset cursor offset exceeds the dataset size and issued groups do not match the epoch end")
+    logging.getLogger(__name__).warning(
+        "Repairing legacy dataset cursor at epoch %d: offset %d -> %d after %d issued groups",
+        epoch,
+        offset,
+        size,
+        cursor["sample_group_index"],
+    )
+    return {**cursor, "sample_offset": size}
+
+
 def restore_dataset_cursor(producer, cursor, *, shuffle):
-    """Validate the whole cursor before changing the producer."""
+    """Validate and restore a cursor, returning the effective cursor for replay."""
     counters = ("sample_offset", "epoch_id", "sample_group_index", "sample_index")
     if any(type(cursor[key]) is not int or cursor[key] < 0 for key in counters):
         raise ValueError("Dataset cursor counters must be nonnegative integers")
@@ -24,13 +48,14 @@ def restore_dataset_cursor(producer, cursor, *, shuffle):
             sampler.rewind(cursor["sample_offset"])
     elif "opd_cursor_identity" in cursor:
         raise ValueError("Cannot restore a weighted OPD cursor without a sampler")
-    elif producer.dataset is not None and cursor["sample_offset"] > len(producer.dataset):
-        raise ValueError("Dataset cursor offset exceeds the dataset size")
+    elif producer.dataset is not None:
+        cursor = normalize_unweighted_cursor(cursor, len(producer.dataset))
     state = {key: copy.deepcopy(cursor[key]) for key in (*counters, "metadata")}
     if sampler is None and producer.dataset is not None and shuffle:
         producer.dataset.shuffle(state["epoch_id"])
     for key, value in state.items():
         setattr(producer, key, value)
+    return cursor
 
 
 def fresh_samples(value):
