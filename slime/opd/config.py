@@ -120,6 +120,30 @@ def load_config(path):
     return cfg
 
 
+def _configure_routing_replay(args, cfg):
+    if getattr(args, "use_rollout_routing_replay", False):
+        # Also normalize direct callers and overrides applied after CLI parsing.
+        args.use_routing_replay = True
+    if not getattr(args, "use_routing_replay", False):
+        return
+    if cfg["prefetch_rollouts"]:
+        raise ValueError("Synchronous MOPD routing replay requires prefetch_rollouts=false")
+    experts = getattr(args, "num_experts", None)
+    topk = getattr(args, "moe_router_topk", None)
+    if not experts or not topk or not 1 <= topk <= experts:
+        raise ValueError("MOPD routing replay requires an MoE student with 1 <= moe_router_topk <= num_experts")
+    if getattr(args, "moe_router_fusion", False):
+        raise ValueError("MOPD routing replay requires unfused router top-k. Disable --moe-router-fusion")
+    balancing = getattr(args, "moe_router_load_balancing_type", None) or []
+    if "sinkhorn" in balancing or "quantile_balancing" in balancing:
+        raise ValueError("MOPD routing replay requires a replayable top-k router")
+    capacity = getattr(args, "moe_expert_capacity_factor", None)
+    if capacity is not None and capacity >= 0:
+        raise ValueError("MOPD routing replay requires dropless MoE. Remove --moe-expert-capacity-factor")
+    if getattr(args, "routing_replay_prefetch_microbatches", 0) < 0:
+        raise ValueError("--routing-replay-prefetch-microbatches must be non-negative")
+
+
 def configure(args):
     if not enabled(args):
         if getattr(args, "opd_objective", "sampled") == "full_vocab_reverse_kl":
@@ -139,8 +163,6 @@ def configure(args):
         "use_kl_loss",
         "keep_old_actor",
         "enable_mtp_training",
-        "use_routing_replay",
-        "use_rollout_routing_replay",
         "allgather_cp",
         "calculate_per_token_loss",
         "colocate",
@@ -167,6 +189,7 @@ def configure(args):
         raise ValueError("Pure MOPD cannot use a sampled-OPD reward postprocessor")
     if getattr(args, "train_backend", "megatron") != "megatron":
         raise ValueError("Full-vocabulary MOPD currently requires the Megatron training backend")
+    _configure_routing_replay(args, cfg)
     if getattr(args, "opd_resolved", None) != cfg:
         logging.getLogger(__name__).info(
             "Resolved full-vocabulary OPD configuration: %s", json.dumps(cfg, sort_keys=True)

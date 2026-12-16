@@ -693,6 +693,9 @@ def train_one_step(
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
+    mopd_replay = args.loss_type == "full_vocab_opd" and getattr(args, "use_routing_replay", False)
+    if mopd_replay:
+        expected_offset = data_iterator[0].offset + num_microbatches
     with backward_timing(get_model_config(model[0])):
         losses_reduced = forward_backward_func(
             forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
@@ -704,6 +707,12 @@ def train_one_step(
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
         )
+
+    if mopd_replay:
+        from slime.opd.routing import check_replay_progress
+
+        # A bypassed router must be detected before committing an optimizer step.
+        check_replay_progress(args, expected_offset)
 
     valid_step = True
     grad_norm = float("nan")

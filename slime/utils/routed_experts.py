@@ -44,6 +44,20 @@ def validate_routed_experts_tensor(
         moe_layers = [layer_id for layer_id in range(num_layers) if layer_id % moe_layer_freq == 0]
     else:
         moe_layers = list(range(num_layers))
+    if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
+        # MOPD replays prompt rows too. A missing row represented by repeated
+        # zeros collapses top-k to one expert and changes the KL at later rows.
+        if experts.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError(f"MOPD R3 requires integer expert IDs, got {experts.dtype}")
+        for chunk in experts.split(4096):
+            routes = chunk[:, moe_layers, :].to(torch.int64)
+            if torch.any((routes < 0) | (routes >= args.num_experts)):
+                raise ValueError(f"MOPD R3 sample {sample_index} has out-of-range expert IDs")
+            if topk > 1:
+                ordered = routes.sort(dim=-1).values
+                if torch.any(ordered[..., 1:] == ordered[..., :-1]):
+                    raise ValueError(f"MOPD R3 sample {sample_index} has duplicate or missing top-k expert IDs")
+        return
     if topk > 1:
         moe_routes = experts[:, moe_layers, :]
         token_layer_present = torch.any(moe_routes != 0, dim=-1)
@@ -200,11 +214,14 @@ class RoutedExpertsMicrobatch:
         tokens: list[torch.Tensor],
         *,
         consumer_count: int,
+        backward_consumer_count: int | None = None,
         prepare_kwargs: dict[str, Any],
     ) -> None:
         self.values = values
         self.tokens = tokens
         self.consumer_count = consumer_count
+        # Block recompute can replay only a prefix of the MoE layers.
+        self.backward_consumer_count = consumer_count if backward_consumer_count is None else backward_consumer_count
         self.prepare_kwargs = prepare_kwargs
         self.index = -1
         self.prefetcher: RoutedExpertsMicrobatchPrefetcher | None = None
@@ -255,7 +272,8 @@ class RoutedExpertsMicrobatch:
             non_blocking=cpu_tensor.is_pinned(),
         )
         self._consumed[stage] += 1
-        if self._consumed[stage] == self.consumer_count:
+        consumers = self.backward_consumer_count if stage == "backward" else self.consumer_count
+        if self._consumed[stage] == consumers:
             self._consumed[stage] = 0
             release_stage = self.prefetcher.release_stage if self.prefetcher is not None else stage
             if stage == release_stage:

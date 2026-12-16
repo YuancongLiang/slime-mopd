@@ -406,6 +406,9 @@ class BatchBuilder:
             idx for idx, present in enumerate(routed_experts_present) if not present and idx not in dead_sample_indices
         ]
         routing_replay_enabled = getattr(self.args, "use_rollout_routing_replay", False)
+        if routing_replay_enabled and getattr(self.args, "opd_objective", None) == "full_vocab_reverse_kl":
+            if dead_sample_indices:
+                raise ValueError("MOPD R3 requires captured routes even for fully masked samples")
         if live_missing and (routing_replay_enabled or any(routed_experts_present)):
             raise ValueError(f"Rollout routed experts are missing for live sample indices {live_missing[:32]}.")
 

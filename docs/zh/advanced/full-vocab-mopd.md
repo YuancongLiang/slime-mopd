@@ -94,9 +94,32 @@ bash examples/on_policy_distillation/run-full-vocab.sh --finetune
 
 模型/optimizer 保持原 checkpoint 格式，额外状态写入 `rollout/opd_state_<rollout_id>.json`，记录更新计数、发布版本映射、teacher head hash 和配置。领域 RNG/cursor/buffer 随 global dataset 状态保存。修改 endpoint/性能参数可迁移；更改 teacher 版本或领域采样语义拒绝精确恢复。评估继续使用评估数据集自己的 reward 配置或 `--rm-type`，不调用 hidden reward hook。
 
+## 同步 MoE 学生的路由重放
+
+在原 MoE 训练命令末尾加一个重放参数。两种模式默认关闭，都要求 `opd.prefetch_rollouts: false`。每批只做一次优化器更新时可将 `opd.max_policy_lag_optimizer_steps` 设为 0。TP、SP、EP 和显存设置见[专家并行说明](mopd-ep.md)。
+
+| 选项 | 学生的专家编号来源 | 适用情况 |
+| --- | --- | --- |
+| `--use-rollout-routing-replay`（R3） | 生成时由 SGLang 返回 | 在线训练首选。可对齐生成和训练选择的专家，增加路由传输和存储开销 |
+| `--use-routing-replay`（R2） | 本批更新前由 Megatron 学生无梯度前向记录 | 生成端无法提供路由，或回放旧轨迹。额外执行一次主干前向，跳过词表投影和教师请求 |
+
+R3 自动启用重放机制，两个选项同时传入时采用 R3。R2 只保证训练阶段复用记录的专家，无法恢复推理端未保存的专家编号。两者均用当前学生分数重新计算门控权重并保留梯度。冻结教师始终按自己的权重独立路由。全词表反向 KL、掩码和归一化方式保持不变。
+
+沿用上文的环境变量，将模型预设和检查点换成对应的 MoE 学生后，在线 R3 和离线 R2 分别可按以下方式运行。离线命令还需要按回放脚本配置 `REPLAY_DATA` 和 `OPD_BENCHMARK_TEACHER_ID`。
+
+```bash
+bash examples/on_policy_distillation/run-full-vocab.sh --use-rollout-routing-replay
+bash examples/on_policy_distillation/run-opd-replay.sh full --use-routing-replay
+```
+
+R3 每个样本需要 `[len(tokens)-1, num_layers, moe_router_topk]` 的整数专家编号，包含 prompt 和被 loss mask 屏蔽的上下文。只有真实 MoE 层参与重放。缺失、越界或重复的 top-k 编号会在校验时被拒绝。末尾无预测目标的 token 和组批 padding 单独补齐。归档缺少路由时显式选 R2。R3 使用 Straw 存储时，可通过 `--routing-replay-prefetch-microbatches` 控制本地磁盘预读，这与跨批生成预取独立。
+
+使用无容量丢弃的 top-k 路由，关闭 `--moe-router-fusion`，不使用 sinkhorn 或 quantile balancing。整层重计算在反向再次重放路由，`MOPD_RECOMPUTE=selective` 的 `moe_act` 和 `none` 只在前向重放。每次优化器更新前校验各层的路由消费次数。重放缓存只在当前批次内有效。
+
 ## 验证与测量
 
 ```bash
+python -m pytest tests/test_opd_routing.py tests/test_opd_ep.py
 python -m pytest tests/test_full_vocab_opd.py tests/test_opd_runtime.py tests/test_opd_tp.py \
   tests/test_opd_megatron_integration.py tests/test_opd_training_step.py tests/test_opd_teacher_server.py
 python -m slime.opd.benchmark --rows 512 --hidden-size 2048 --vocab-size 248320 --chunk-tokens 256
@@ -109,4 +132,4 @@ torchrun --standalone --nproc-per-node=2 -m slime.opd.benchmark --hidden-size 40
 
 本次验证共 92 项通过：34 项新增 MOPD 测试（含 TP=1/2 独立服务）及 58 项既有回归测试；另通过 Ruff、启动脚本语法和 `git diff --check`。独立服务测试使用临时生成的小型 HF 模型，梯度集成测试使用小型 Megatron GPT，不能替代真实 Qwen 混合注意力/MoE 模型的端到端验收。
 
-首版要求纯文本、BF16、无 bias 的 head、PP=CP=1；拒绝 VPP/MTP/routing replay/FP8/partial rollout 等未适配组合。teacher 每副本常驻一个主干，数量受 GPU 容量限制，没有 CPU/NVMe 主干换入换出。权重发布复用原实现，尚非双 snapshot 完全异步 publisher。固定 workspace 覆盖大型 OPD vocabulary 临时张量，不代表整个框架零动态分配。
+当前要求纯文本、BF16、无 bias 的 head、PP=CP=1。拒绝 VPP、MTP、FP8、partial rollout 等未适配组合。teacher 每副本常驻一个主干，数量受 GPU 容量限制，没有 CPU/NVMe 主干换入换出。权重发布复用原实现，尚非双 snapshot 完全异步 publisher。固定 workspace 覆盖大型 OPD vocabulary 临时张量，不代表整个框架零动态分配。

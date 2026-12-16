@@ -314,7 +314,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self.weights_backuper.restore(target_tag)
         self._active_model_tag = target_tag
 
-    def fill_routing_replay(self, data_iterator, num_microbatches, rollout_data):
+    def fill_routing_replay(self, data_iterator, num_microbatches, rollout_data, *, backward_consumer_count=None):
         if "rollout_routed_experts" not in rollout_data:
             raise ValueError(
                 "rollout_routed_experts is required in rollout_data when use_rollout_routing_replay is set."
@@ -334,12 +334,15 @@ class MegatronTrainRayActor(TrainRayActor):
                 if isinstance(config.moe_layer_freq, int):
                     if layer_id % config.moe_layer_freq != 0:
                         continue
-                elif isinstance(config.moe_layer_freq, list):
+                elif isinstance(config.moe_layer_freq, (list, tuple)):
                     assert len(config.moe_layer_freq) == config.num_layers
                     if config.moe_layer_freq[layer_id] == 0:
                         continue
                 layer_ids.append(layer_id)
-        assert len(layer_ids) == len(RoutingReplay.all_routing_replays)
+        if len(layer_ids) != len(RoutingReplay.all_routing_replays):
+            raise RuntimeError(
+                f"R3 expected {len(layer_ids)} MoE layers, registered {len(RoutingReplay.all_routing_replays)} routers"
+            )
 
         for iterator in data_iterator:
             iterator.reset()
@@ -365,10 +368,12 @@ class MegatronTrainRayActor(TrainRayActor):
             if layer_ids and all(disk_backed):
                 if disk_prefetcher is None:
                     disk_prefetcher = RoutedExpertsMicrobatchPrefetcher(self.args.routing_replay_prefetch_microbatches)
+                    RoutingReplay.register_lazy_resource(disk_prefetcher)
                 source = RoutedExpertsMicrobatch(
                     values,
                     batch["tokens"],
                     consumer_count=len(layer_ids),
+                    backward_consumer_count=backward_consumer_count,
                     prepare_kwargs=prepare_kwargs,
                 )
                 disk_prefetcher.add(source)
@@ -390,7 +395,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if disk_prefetcher is not None:
             disk_prefetcher.start()
-            RoutingReplay.register_lazy_resource(disk_prefetcher)
 
         del rollout_data["rollout_routed_experts"]
 
@@ -477,7 +481,8 @@ class MegatronTrainRayActor(TrainRayActor):
         num_microbatches = rollout_data["num_microbatches"]
         global_batch_sizes = rollout_data["global_batch_sizes"]
 
-        if self.args.use_rollout_routing_replay:
+        mopd_replay = self.args.loss_type == "full_vocab_opd" and self.args.use_routing_replay
+        if self.args.use_rollout_routing_replay and not mopd_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
 
         with inverse_timer("train_wait"), timer("train"):
@@ -565,7 +570,12 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
             # Train
-            if self.args.use_routing_replay:
+            replay_context = nullcontext()
+            if mopd_replay:
+                from slime.opd.routing import student_replay
+
+                replay_context = student_replay(self, data_iterator, num_microbatches, rollout_data)
+            elif self.args.use_routing_replay:
                 os.environ["ROUTING_REPLAY_STAGE"] = "replay_backward"
                 if self.args.use_rollout_routing_replay:
                     # Hold each microbatch across forward and recompute; release
@@ -583,7 +593,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 from slime.opd.expert_parallel import ep_targets
 
                 target_context = ep_targets(self.args, self.model[0], rollout_data)
-            with timer("actor_train"), target_context:
+            with timer("actor_train"), replay_context, target_context:
                 train(
                     rollout_id,
                     self.model,
@@ -607,7 +617,7 @@ class MegatronTrainRayActor(TrainRayActor):
         rollout_data.pop("_opd_cpu_inputs", None)
         train_data_utils.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 
-        if self.args.use_routing_replay:
+        if self.args.use_routing_replay and not mopd_replay:
             RoutingReplay.clear_all()
 
         # update the cpu actor weight to the latest model

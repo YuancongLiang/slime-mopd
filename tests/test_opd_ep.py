@@ -2,6 +2,7 @@
 
 import os
 from argparse import Namespace
+from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ from slime.opd.protocol import request_id
 NUM_GPUS = 2
 
 
-def _ep_worker(rank, rendezvous, world):
+def _ep_worker(rank, rendezvous, world, replay):
     torch.cuda.set_device(rank)
     if torch.cuda.get_device_capability()[0] == 8:
         os.environ.setdefault("NVTE_FLASH_ATTN_V4", "0")
@@ -147,7 +148,33 @@ def _ep_worker(rank, rendezvous, world):
         student.module._opd_targets = runtime
         iterator = DataIterator(data, data["micro_batch_indices"])
         get_collector().start(Namespace(use_opd=True), 0)
-        with ep_targets(args, student, data):
+        replay_context = nullcontext()
+        if replay:
+            from slime.backends.megatron_utils.actor import MegatronTrainRayActor
+            from slime.opd.routing import student_replay
+            from slime.utils.routing_replay import register_routing_replay
+
+            os.environ["ENABLE_ROUTING_REPLAY"] = "1"
+            register_routing_replay(student.module.decoder.layers[0].mlp.router)
+            args.num_layers = args.moe_layer_freq = 1
+            args.num_experts = 4
+            args.use_rollout_routing_replay = True
+            args.data_pad_size_multiplier = 4
+            args.sequence_parallel = tp > 1
+            args.allgather_cp = False
+            args.recompute_granularity = "selective"
+            args.recompute_modules = ["moe_act"]
+            # Use external routes that vary by sequence and DP rank. The
+            # reference independently constructs its local TP slice below.
+            data["rollout_routed_experts"] = [
+                (torch.arange((length - 1) * 2).reshape(-1, 1, 2) + dp_rank + i) % 4
+                for i, length in enumerate(lengths)
+            ]
+            actor = Namespace(args=args, model=[student])
+            actor.fill_routing_replay = MegatronTrainRayActor.fill_routing_replay.__get__(actor)
+            replay_context = student_replay(actor, [iterator], [2], data)
+
+        with replay_context, ep_targets(args, student, data):
             for i in range(2):
                 batch = get_batch(iterator, list(data), pad_multiplier=4)
                 kwargs = dict(
@@ -161,8 +188,24 @@ def _ep_worker(rank, rendezvous, world):
                 student.zero_grad_buffer()
                 reference.zero_grad_buffer()
                 mask = batch["loss_masks"][0]
+                if replay:
+                    os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
                 with distillation_head(args, student, batch):
                     actual = student(**kwargs)
+                if replay:
+                    os.environ["ROUTING_REPLAY_STAGE"] = "replay_backward"
+                    rows = batch["tokens"].numel()
+                    ids = (torch.arange(rows * 2, device="cuda").view(rows, 2) + dp_rank + i) % 4
+                    ids[lengths[i] - 1] = ids.new_tensor([0, 1])
+                    ids[lengths[i] :] = torch.arange((rows - lengths[i]) * 2, device="cuda").view(-1, 2) % 4
+                    local = ids.chunk(tp)[tp_rank].contiguous()
+
+                    def explicit_topk(scores, *args, indices=local, **kwargs):
+                        return scores.gather(1, indices), indices
+
+                    reference.module.decoder.layers[0].mlp.router.router_replay = Namespace(
+                        get_replay_topk=explicit_topk
+                    )
                 actual, _ = loss(args, batch, actual, lambda x, mask=mask: (x * mask).sum() / 2)
                 actual.backward()
                 student.finish_grad_sync()
@@ -218,8 +261,9 @@ def _ep_worker(rank, rendezvous, world):
 
 
 @pytest.mark.parametrize("world", [2, 4])
-def test_full_vocab_moe_ep_matches_materialized_logits(tmp_path, world):
+@pytest.mark.parametrize("replay", [False, True])
+def test_full_vocab_moe_ep_matches_materialized_logits(tmp_path, world, replay):
     if torch.cuda.device_count() < world:
         pytest.skip(f"Requires {world} CUDA GPUs")
     os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
-    mp.spawn(_ep_worker, args=("file://" + str(tmp_path / "ep"), world), nprocs=world, join=True)
+    mp.spawn(_ep_worker, args=("file://" + str(tmp_path / "ep"), world, replay), nprocs=world, join=True)
