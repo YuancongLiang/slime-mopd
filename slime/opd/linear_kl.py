@@ -69,7 +69,7 @@ def _reduce(tensor, op, group):
             dist.all_reduce(tensor, op=op, group=group)
 
 
-def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0):
+def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0, *, keep_gradient_inputs=False):
     if valid == 0 and (group is None or dist.get_world_size(group) == 1):
         zeros = s.new_zeros(s.shape[0], dtype=torch.float32)
         return zeros, s.new_zeros((4, s.shape[0]), dtype=torch.float32)
@@ -87,26 +87,60 @@ def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0):
     s.sub_(maxima[0, :, None])
     t.sub_(maxima[1, :, None])
     difference = s - t
-    moments = torch.stack((s.exp_().sum(-1), t.exp_().sum(-1), difference.mul_(s).sum(-1)))
+    sum_s, sum_t = s.exp_().sum(-1), t.exp_().sum(-1)
+    if keep_gradient_inputs:
+        # Reuse the consumed teacher projection for the centered logit
+        # difference. The student buffer already holds exp(s - max_s).
+        t.copy_(difference)
+    moments = torch.stack((sum_s, sum_t, difference.mul_(s).sum(-1)))
     _reduce(moments, dist.ReduceOp.SUM, group)
     mean = moments[2] / moments[0]
     kl = mean - moments[0].log() + moments[1].log()
     return kl, torch.stack((maxima[0], maxima[1], moments[0], mean))
 
 
-def _gradient(s, t, valid, stats, upstream, temperature, backend, *, ts=1.0, tt=1.0):
+def _gradient(s, t, valid, stats, upstream, temperature, backend, *, ts=1.0, tt=1.0, from_stats=False):
     if backend == "tilelang":
         from .tilelang_kl import gradient
 
         return gradient(s, t, valid, stats, upstream, temperature, ts, tt)
     if valid:
         a, b = s[:, :valid], t[:, :valid]
-        a.sub_(stats[0, :, None])
-        b.sub_(stats[1, :, None]).neg_().add_(a).sub_(stats[3, :, None])
-        a.exp_().div_(stats[2, :, None]).mul_(b).mul_(upstream[:, None] / temperature)
+        if not from_stats:
+            a.sub_(stats[0, :, None])
+            b.sub_(stats[1, :, None]).neg_().add_(a)
+            a.exp_()
+        b.sub_(stats[3, :, None])
+        a.div_(stats[2, :, None]).mul_(b).mul_(upstream[:, None] / temperature)
     if valid < s.shape[1]:
         s[:, valid:] = 0
     return s
+
+
+def _linear_gradients(hidden, weight, dz, projection, dh, dw):
+    if projection is not None:
+        # Both projections have been consumed. Reuse the low-precision buffer for dZ.
+        dz = projection.copy_(dz)
+    torch.mm(dz, weight, out=dh)
+    if dw is None:
+        return
+    if dw.dtype == dz.dtype:
+        dw.addmm_(dz.t(), hidden)
+    else:
+        # Never round the weight-sized increment through BF16.
+        from megatron.core.tensor_parallel.layers import fused_weight_gradient_mlp_cuda
+
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(hidden, dz, dw)
+
+
+def _dummy_wgrad(weight):
+    # Set the flag at backward time, when DDP consumes this parameter.
+    weight.grad_added_to_main_grad = True
+    if not weight.is_cuda:
+        return weight.new_zeros(()).expand_as(weight)
+    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+    return get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
 
 
 class _LinearReverseKL(torch.autograd.Function):
@@ -125,13 +159,19 @@ class _LinearReverseKL(torch.autograd.Function):
         backend,
         workspace,
         accumulate_main_grad,
+        row_weights,
     ):
         rank = dist.get_rank(group) if group is not None else 0
         valid = max(0, min(weight.shape[0], vocab_size - rank * weight.shape[0]))
         n = hidden.shape[0]
         dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         loss = torch.empty(n, dtype=dtype, device=hidden.device)
-        saved = torch.empty(4, n, dtype=dtype, device=hidden.device)
+        fused = row_weights is not None
+        if fused:
+            dh = torch.empty_like(hidden)
+            dw = weight.main_grad if weight.requires_grad else None
+        else:
+            saved = torch.empty(4, n, dtype=dtype, device=hidden.device)
         collector = get_collector()
         collector.add("head_loss_rows", n)
         with (
@@ -140,20 +180,45 @@ class _LinearReverseKL(torch.autograd.Function):
         ):
             for start in range(0, n, chunk):
                 end = min(start + chunk, n)
-                s, t, _ = _project_pair(
+                s, t, projection = _project_pair(
                     hidden[start:end], weight, teacher_hidden[start:end], teacher_weight, scratch, ts, tt, backend
                 )
-                loss[start:end], saved[:, start:end] = _stats(s, t, valid, group, backend, ts, tt)
+                loss[start:end], stats = _stats(s, t, valid, group, backend, ts, tt, keep_gradient_inputs=fused)
+                if fused:
+                    dz = _gradient(
+                        s, t, valid, stats, row_weights[start:end], ts, backend, ts=ts, tt=tt, from_stats=True
+                    )
+                    _linear_gradients(hidden[start:end], weight, dz, projection, dh[start:end], dw)
+                else:
+                    saved[:, start:end] = stats
+            if fused:
+                _reduce(dh, dist.ReduceOp.SUM, group)
+        ctx.fused = fused
+        if fused:
+            ctx.save_for_backward(dh, weight, row_weights)
+            return loss
         ctx.save_for_backward(hidden, weight, teacher_hidden, teacher_weight, saved)
         ctx.options = (valid, group, chunk, ts, tt, backend, workspace, accumulate_main_grad)
         return loss
 
     @staticmethod
     def backward(ctx, upstream):
+        if ctx.fused:
+            dh, weight, expected = ctx.saved_tensors
+            with get_collector().time("head_loss_backward", gpu=dh.is_cuda):
+                # A zero absolute tolerance matters for small per-token weights.
+                if not torch.allclose(upstream, expected, rtol=1e-6, atol=0):
+                    raise RuntimeError(
+                        "MOPD fused backward upstream mismatch: main_grad may already contain an incorrect "
+                        "update. Discard this step and check the loss scaling or set opd.fused_backward=false."
+                    )
+                dw = _dummy_wgrad(weight) if weight.requires_grad else None
+            return (dh, dw) + (None,) * 11
+
         hidden, weight, th, tw, saved = ctx.saved_tensors
         valid, group, chunk, ts, tt, backend, workspace, main_grad = ctx.options
         dh = torch.empty_like(hidden)
-        dw = weight.main_grad if main_grad else torch.zeros_like(weight)
+        dw = (weight.main_grad if main_grad else torch.zeros_like(weight)) if weight.requires_grad else None
         with (
             get_collector().time("head_loss_backward", gpu=hidden.is_cuda),
             workspace.lease(hidden, weight, chunk, backend) as scratch,
@@ -164,25 +229,11 @@ class _LinearReverseKL(torch.autograd.Function):
                     hidden[start:end], weight, th[start:end], tw, scratch, ts, tt, backend
                 )
                 dz = _gradient(s, t, valid, saved[:, start:end], upstream[start:end], ts, backend, ts=ts, tt=tt)
-                if projection is not None:
-                    # Both projections have been consumed. Reuse the low-precision buffer for dZ.
-                    dz = projection.copy_(dz)
-                torch.mm(dz, weight, out=dh[start:end])
-                if dw.dtype == dz.dtype:
-                    dw.addmm_(dz.t(), hidden[start:end])
-                else:
-                    # Megatron's FP32 main_grad must not round through a BF16 weight-sized temporary.
-                    from megatron.core.tensor_parallel.layers import fused_weight_gradient_mlp_cuda
-
-                    fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(hidden[start:end], dz, dw)
+                _linear_gradients(hidden[start:end], weight, dz, projection, dh[start:end], dw)
             _reduce(dh, dist.ReduceOp.SUM, group)
-        if main_grad:
-            weight.grad_added_to_main_grad = True
-            # Megatron DDP needs its parameter hook even though main_grad is already accumulated.
-            from transformer_engine.pytorch.module.base import get_dummy_wgrad
-
-            dw = get_dummy_wgrad(list(weight.shape), hidden.dtype, zero=getattr(weight, "zero_out_wgrad", False))
-        return dh, dw, None, None, None, None, None, None, None, None, None, None
+        if main_grad and weight.requires_grad:
+            dw = _dummy_wgrad(weight)
+        return (dh, dw) + (None,) * 11
 
 
 def fused_linear_reverse_kl(
@@ -199,7 +250,9 @@ def fused_linear_reverse_kl(
     backend="torch",
     workspace=None,
     accumulate_main_grad=False,
+    row_weights=None,
 ):
+    """Passing the exact loss derivative per row enables eager Megatron gradients."""
     if hidden.ndim != 2 or weight.ndim != 2 or hidden.shape[1] != weight.shape[1]:
         raise ValueError("Expected hidden [rows,H] and head [local_vocab,H]")
     if teacher_hidden.shape != hidden.shape or teacher_weight.shape != weight.shape:
@@ -224,8 +277,22 @@ def fused_linear_reverse_kl(
     vocab_size = weight.shape[0] * size if vocab_size is None else vocab_size
     if not 0 < vocab_size <= weight.shape[0] * size:
         raise ValueError("Invalid global vocabulary size")
-    if accumulate_main_grad and not hasattr(weight, "main_grad"):
+    # Autograd.Function.forward itself always runs under no_grad.
+    if not torch.is_grad_enabled() or not hidden.requires_grad:
+        row_weights = None
+    if (
+        torch.is_grad_enabled()
+        and weight.requires_grad
+        and accumulate_main_grad
+        and getattr(weight, "main_grad", None) is None
+    ):
         raise ValueError("Megatron main_grad buffer is required")
+    if row_weights is not None:
+        if weight.requires_grad and not accumulate_main_grad:
+            raise ValueError("Fused backward requires accumulate_main_grad=True for trainable weights")
+        if row_weights.shape != (hidden.shape[0],) or row_weights.device != hidden.device or row_weights.requires_grad:
+            raise ValueError("row_weights must be detached, on the hidden device and contain one value per row")
+        row_weights = row_weights.to(torch.float64 if hidden.dtype == torch.float64 else torch.float32)
     return _LinearReverseKL.apply(
         hidden,
         weight,
@@ -239,4 +306,5 @@ def fused_linear_reverse_kl(
         backend,
         workspace if workspace is not None else Workspace(),
         accumulate_main_grad,
+        row_weights,
     )

@@ -279,8 +279,50 @@ def _load_targets(runtime, batch, weight, group, rank):
     return list(zip(row_groups, packed.split(counts), heads.values(), strict=True))
 
 
+def _response_slices(batch):
+    offset = 0
+    for total, response, mask in zip(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], strict=True
+    ):
+        if response <= 0 or total <= response or len(mask) != response:
+            raise ValueError(
+                f"Invalid MOPD alignment: total_length={total}, response_length={response}, mask_length={len(mask)}"
+            )
+        yield slice(offset + total - response - 1, offset + total - 1)
+        offset += total
+
+
+@torch.no_grad()
+def _row_weights(args, batch, output, num_microbatches, step_global_batch_size, grad_scale_func):
+    """Derivative of the scheduled loss with respect to packed FP32 KL rows (CP=1)."""
+    from megatron.core import mpu
+
+    scale = output.new_ones(())
+    if grad_scale_func is not None:
+        scale = grad_scale_func(scale).reshape(())
+    if step_global_batch_size is not None:
+        # Mirror the reverse order of Megatron forward_step_calc_loss and
+        # Slime loss_function, including rounding before the factors cancel.
+        scale = scale / num_microbatches
+        scale = scale * mpu.get_data_parallel_world_size(with_context_parallel=True)
+        scale = scale / step_global_batch_size * num_microbatches
+    scale = scale * args.opd_resolved["coefficient"]
+    # A rollout may have sibling fragments in other microbatches. Use the
+    # same step-wide denominators as get_sum_of_sample_mean.
+    denoms = batch.get("rollout_mask_sums")
+    if denoms is None:
+        denoms = [mask.sum() for mask in batch["loss_masks"]]
+    if not isinstance(denoms, torch.Tensor):
+        denoms = torch.stack(denoms)
+    scales = scale / denoms.clamp_min(1)
+    weights = torch.zeros_like(output)
+    for rows, mask, factor in zip(_response_slices(batch), batch["loss_masks"], scales.unbind(), strict=True):
+        torch.mul(mask, factor.view(1), out=weights[rows])
+    return weights
+
+
 @contextmanager
-def distillation_head(args, model, batch):
+def distillation_head(args, model, batch, *, num_microbatches=1, step_global_batch_size=None, grad_scale_func=None):
     from megatron.core import mpu
 
     if hasattr(args, "_opd_version_steps") and not getattr(args, "debug_train_only", False):
@@ -320,9 +362,14 @@ def distillation_head(args, model, batch):
     def forward(layer, input_, weight=None, **kwargs):
         hidden = gather_hidden(layer, input_).squeeze(1)
         output = hidden.new_zeros(hidden.shape[0], dtype=torch.float32)
+        weights = None
+        if runtime.cfg.get("fused_backward", True) and torch.is_grad_enabled() and hidden.requires_grad:
+            weights = _row_weights(args, batch, output, num_microbatches, step_global_batch_size, grad_scale_func)
         # Keep zero-row groups in the graph for DDP's LM-head hook, even
         # when the entire microbatch was masked out.
-        for rows, teacher_hidden, teacher_head in groups:
+        # Autograd visits the index_copy chain in reverse. Preserve that
+        # FP32 main_grad accumulation order when moving dW into forward.
+        for rows, teacher_hidden, teacher_head in (reversed(groups) if weights is not None else groups):
             values = fused_linear_reverse_kl(
                 hidden.index_select(0, rows),
                 weight if weight is not None else layer.weight,
@@ -336,6 +383,7 @@ def distillation_head(args, model, batch):
                 backend=runtime.cfg["backend"],
                 workspace=runtime.workspace,
                 accumulate_main_grad=True,
+                row_weights=weights.index_select(0, rows) if weights is not None else None,
             )
             output = output.index_copy(0, rows, values)
         return output[:, None, None], None
@@ -349,16 +397,7 @@ def distillation_head(args, model, batch):
 
 
 def loss(args, batch, output, sum_of_sample_mean):
-    offset, parts = 0, []
-    for total, response, mask in zip(
-        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], strict=True
-    ):
-        if response <= 0 or total <= response or len(mask) != response:
-            raise ValueError(
-                f"Invalid MOPD alignment: total_length={total}, response_length={response}, mask_length={len(mask)}"
-            )
-        parts.append(output[0, offset + total - response - 1 : offset + total - 1, 0])
-        offset += total
+    parts = [output[0, rows, 0] for rows in _response_slices(batch)]
     if sum(part.numel() for part in parts) != sum(batch["response_lengths"]):
         raise ValueError("MOPD response logits are not aligned with response_lengths")
     collector = get_collector()

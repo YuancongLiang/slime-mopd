@@ -469,9 +469,10 @@ def test_ep_lanes_pack_independently_and_return_an_idle_suffix():
 
 
 @pytest.mark.parametrize(
-    "key,default", [("ep_share_heads", True), ("ep_align_microbatches", False), ("ep_prefetch_hidden", False)]
+    "key,default",
+    [("ep_share_heads", True), ("ep_align_microbatches", False), ("ep_prefetch_hidden", False), ("fused_backward", True)],
 )
-def test_ep_options_are_performance_only(tmp_path, key, default):
+def test_execution_options_are_performance_only(tmp_path, key, default):
     path, config = config_file(tmp_path)
     original = load_config(path)
     assert original[key] is default

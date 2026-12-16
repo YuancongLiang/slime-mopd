@@ -37,6 +37,7 @@ def load_config(path):
     defaults = {
         "backend": "tilelang",
         "chunk_tokens": 256,
+        "fused_backward": True,
         "student_temperature": 1.0,
         "teacher_temperature": 1.0,
         "coefficient": 1.0,
@@ -58,7 +59,7 @@ def load_config(path):
     for key in ("chunk_tokens", "head_cache_bytes", "max_context_tokens"):
         _positive(cfg[key], key, integer=True)
     _positive(cfg["max_policy_lag_optimizer_steps"], "max_policy_lag_optimizer_steps", integer=True, zero=True)
-    for key in ("ep_share_heads", "ep_prefetch_hidden", "ep_align_microbatches"):
+    for key in ("fused_backward", "ep_share_heads", "ep_prefetch_hidden", "ep_align_microbatches"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if type(cfg["prefetch_rollouts"]) is not bool:

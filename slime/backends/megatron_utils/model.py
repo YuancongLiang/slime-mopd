@@ -669,7 +669,15 @@ def train_one_step(
 
             if getattr(args, "opd_objective", "sampled") == "full_vocab_reverse_kl" and args.use_opd:
                 from slime.opd.megatron import distillation_head
-                with distillation_head(args, model, batch):
+
+                with distillation_head(
+                    args,
+                    model,
+                    batch,
+                    num_microbatches=num_microbatches,
+                    step_global_batch_size=step_global_batch_size,
+                    grad_scale_func=get_model_config(model).grad_scale_func,
+                ):
                     with opd_collector.time("learner_forward", gpu=True):
                         output_tensor = model(**forward_kwargs)
             else:

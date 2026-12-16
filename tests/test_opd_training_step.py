@@ -226,7 +226,7 @@ def _step_worker(rank, rendezvous, tied):
             collector.start(args, 0)
             with patch("slime.backends.megatron_utils.model.get_args", return_value=args):
                 metrics, _ = train_one_step(
-                    args, 0, 0, [DataIterator(data, [[0, 1]])], [wrapped], optimizer, scheduler, 1, 2
+                    args, 0, 0, [DataIterator(data, [[0], [1]])], [wrapped], optimizer, scheduler, 2, 2
                 )
             counters = collector.snapshot()["counters"]
             assert counters["head_loss_rows"] == (0 if masked else 4)

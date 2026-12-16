@@ -100,6 +100,7 @@ def _head_worker(rank, rendezvous, sp):
                 chunk_tokens=4,
                 workspace=Workspace(),
                 accumulate_main_grad=True,
+                row_weights=torch.ones(h.shape[0], device=h.device),
             )
             return out, None
 
@@ -132,3 +133,75 @@ def _head_worker(rank, rendezvous, sp):
 def test_megatron_main_grad_and_sp(tmp_path, sp):
     os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
     mp.spawn(_head_worker, args=("file://" + str(tmp_path / "rendezvous"), sp), nprocs=2, join=True)
+
+
+def test_mixed_teachers_and_scheduled_rollout_weights(monkeypatch):
+    """Compare both paths through Slime's real reducer using interleaved teacher rows."""
+    mpu = pytest.importorskip("megatron.core").mpu
+    from slime.backends.megatron_utils.loss import loss_function
+    from slime.opd.linear_kl import Workspace
+    from slime.opd.megatron import distillation_head
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda with_context_parallel: 2)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    torch.manual_seed(19)
+    layer = torch.nn.Linear(16, 128, bias=False)
+    layer.sequence_parallel = False
+    cfg = dict(
+        teachers={"a": {}, "b": {}},
+        backend="torch",
+        head_cache_bytes=1 << 20,
+        chunk_tokens=2,
+        student_temperature=0.7,
+        teacher_temperature=1.3,
+        coefficient=1.7,
+    )
+    args = Namespace(
+        opd_resolved=cfg,
+        loss_type="full_vocab_opd",
+        allgather_cp=False,
+        calculate_per_token_loss=False,
+        recompute_loss_function=False,
+        context_parallel_size=1,
+    )
+    heads = {name: torch.randn_like(layer.weight) * 0.1 for name in cfg["teachers"]}
+    teacher = torch.randn(3, 3, 16)
+    runtime = Namespace(
+        cfg=cfg,
+        identity={"vocab_size": 119},
+        heads=heads,
+        head=lambda target, w, rank: heads[target["teacher_id"]],
+        hidden=lambda target, tokens, length: teacher[tokens[0], :length],
+        workspace=Workspace(),
+    )
+    model = Namespace(output_layer=layer, share_embeddings_and_output_weights=False, _opd_targets=runtime)
+    batch = dict(
+        opd_targets=[dict(teacher_id=name) for name in "aba"],
+        total_lengths=[5, 4, 6],
+        response_lengths=[3, 2, 2],
+        loss_masks=[torch.tensor([1, 0, 1]), torch.tensor([0, 1]), torch.tensor([1, 1])],
+        unconcat_tokens=[torch.arange(n) + i for i, n in enumerate([5, 4, 6])],
+        # The two 'a' fragments have additional siblings in another microbatch.
+        rollout_mask_sums=torch.tensor([9, 1, 9]),
+    )
+    hidden = torch.randn(16, 1, 16, requires_grad=True)
+
+    def scale(loss):
+        return loss * torch.tensor([8.0])
+
+    results = []
+    accumulated = torch.randn_like(layer.weight) * 0.01
+    for fused in (False, True):
+        cfg["fused_backward"] = fused
+        layer.weight.main_grad = accumulated.clone()
+        with distillation_head(args, model, batch, num_microbatches=3, step_global_batch_size=7, grad_scale_func=scale):
+            values, _ = layer(hidden)
+        scheduled, normalizer, _ = loss_function(args, batch, 3, 7, values.transpose(0, 1))
+        dh, _ = torch.autograd.grad(scale(scheduled / normalizer / 3), (hidden, layer.weight))
+        results.append((values, dh, layer.weight.main_grad))
+    for old, new in zip(*results, strict=True):
+        assert old.count_nonzero()
+        torch.testing.assert_close(new, old, atol=0, rtol=0)

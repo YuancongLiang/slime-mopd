@@ -6,7 +6,7 @@
 
 - `train_mopd.py`：独立 rollout、learner、外部 teacher 三池，可选单批 rollout 预取。checkpoint 批次不预取下一批，避免保存超前的采样 cursor。
 - `slime.opd.teacher_server`：每个冻结 teacher 副本使用独立的 `torchrun` TP/EP 进程组。使用 Megatron 主干，不创建 optimizer/DDP、不执行 LM head，返回最终 norm 后的 response 预测位置 hidden。
-- `slime.opd.linear_kl`：自定义 autograd 覆盖两端 head 和 `KL(student || teacher)`，按 token chunk 重算，teacher 不求梯度。
+- `slime.opd.linear_kl`：自定义 autograd 覆盖两端 head 和 `KL(student || teacher)`，默认在前向中按 token 块计算学生梯度，teacher 不求梯度。
 - `slime.opd.tilelang_kl`：SM80+ FP32 行统计与 dZ kernel，显式输出 buffer。动态行数避免为每种尾块长度重新编译；GEMM 使用 PyTorch/cuBLAS，TP 使用 NCCL。
 - 领域加权抽样、teacher 多副本、head 缓存、二进制 hidden、版本/shape/tokenizer 校验、策略滞后与恢复状态。
 - 旧 RL/SFT/sampled OPD 默认路径保留；未启用时不加载新 kernel 或创建 teacher 服务。
@@ -94,25 +94,33 @@ bash examples/on_policy_distillation/run-full-vocab.sh --finetune
 
 模型/optimizer 保持原 checkpoint 格式，额外状态写入 `rollout/opd_state_<rollout_id>.json`，记录更新计数、发布版本映射、teacher head hash 和配置。领域 RNG/cursor/buffer 随 global dataset 状态保存。修改 endpoint/性能参数可迁移；更改 teacher 版本或领域采样语义拒绝精确恢复。评估继续使用评估数据集自己的 reward 配置或 `--rm-type`，不调用 hidden reward hook。
 
+## 全词表 head 的前向求梯度
+
+`opd.fused_backward` 默认开启。Torch 和 TileLang 都会在每个块计算完逐行 KL 后立即计算学生 logits 梯度。两次投影加上 `dH`、`dW` 共四次大矩阵乘法。TP 在前向归约 `dH`。每个教师分组只保存有效行的 BF16 `dH`、FP32 行权重和对学生参数的引用，复用既有词表工作区。
+
+设第 \(r\) 行属于片段 \(i\)，其掩码为 \(m_r\)，整条轨迹在本次更新中的掩码总和为 \(D_i\)。学生 KL 行的上游梯度为
+
+\[
+w_r = s_{\rm opt}\, c\, \frac{N_{\rm DP}}{B_{\rm step}}\,
+      \frac{m_r}{\max(1,D_i)}.
+\]
+
+其中 \(s_{\rm opt}\) 来自优化器的 loss scale，\(c\) 是 `opd.coefficient`，\(B_{\rm step}\) 是本次更新实际全局轨迹数。Slime 的微批数乘数与 Megatron 的除数抵消，代码保留两步运算以对齐浮点舍入。分母直接使用 `rollout_mask_sums`，涵盖落在其他微批的同轨迹片段。EP 使用普通数据并行组的大小，专家数和 TP 大小不引入额外乘数。
+
+训练前向已将 `dW` 写入 FP32 `weight.main_grad`。反向先用 `torch.allclose(rtol=1e-6, atol=0)` 校验实际权重，再返回保存的 `dH` 和供 DDP hook 使用的占位梯度。校验失败必须丢弃该步梯度，检查损失缩放后重跑。自定义损失或对照实验可在启动前设 `opd.fused_backward: false`，恢复反向重算投影。纯前向请使用 `torch.no_grad()` 或 `torch.inference_mode()`，避免在探测时累加梯度。
+
 ## 同步 MoE 学生的路由重放
 
-在原 MoE 训练命令末尾加一个重放参数。两种模式默认关闭，都要求 `opd.prefetch_rollouts: false`。每批只做一次优化器更新时可将 `opd.max_policy_lag_optimizer_steps` 设为 0。TP、SP、EP 和显存设置见[专家并行说明](mopd-ep.md)。
+在线训练和固定轨迹回放都采用 R3。在原 MoE 训练命令末尾添加 `--use-rollout-routing-replay`，设置 `opd.prefetch_rollouts: false`。训练端复用生成时学生实际选择的全局专家编号，用当前学生分数计算门控权重并保留梯度。冻结教师按自己的权重独立路由。全词表反向 KL、掩码和归一化方式保持不变。
 
-| 选项 | 学生的专家编号来源 | 适用情况 |
-| --- | --- | --- |
-| `--use-rollout-routing-replay`（R3） | 生成时由 SGLang 返回 | 在线训练首选。可对齐生成和训练选择的专家，增加路由传输和存储开销 |
-| `--use-routing-replay`（R2） | 本批更新前由 Megatron 学生无梯度前向记录 | 生成端无法提供路由，或回放旧轨迹。额外执行一次主干前向，跳过词表投影和教师请求 |
-
-R3 自动启用重放机制，两个选项同时传入时采用 R3。R2 只保证训练阶段复用记录的专家，无法恢复推理端未保存的专家编号。两者均用当前学生分数重新计算门控权重并保留梯度。冻结教师始终按自己的权重独立路由。全词表反向 KL、掩码和归一化方式保持不变。
-
-沿用上文的环境变量，将模型预设和检查点换成对应的 MoE 学生后，在线 R3 和离线 R2 分别可按以下方式运行。离线命令还需要按回放脚本配置 `REPLAY_DATA` 和 `OPD_BENCHMARK_TEACHER_ID`。
+沿用上文的环境变量，将模型预设和检查点换成对应的 MoE 学生。离线命令还需要配置 `REPLAY_DATA` 和 `OPD_BENCHMARK_TEACHER_ID`。
 
 ```bash
 bash examples/on_policy_distillation/run-full-vocab.sh --use-rollout-routing-replay
-bash examples/on_policy_distillation/run-opd-replay.sh full --use-routing-replay
+bash examples/on_policy_distillation/run-opd-replay.sh full --use-rollout-routing-replay
 ```
 
-R3 每个样本需要 `[len(tokens)-1, num_layers, moe_router_topk]` 的整数专家编号，包含 prompt 和被 loss mask 屏蔽的上下文。只有真实 MoE 层参与重放。缺失、越界或重复的 top-k 编号会在校验时被拒绝。末尾无预测目标的 token 和组批 padding 单独补齐。归档缺少路由时显式选 R2。R3 使用 Straw 存储时，可通过 `--routing-replay-prefetch-microbatches` 控制本地磁盘预读，这与跨批生成预取独立。
+每个样本需要 `[len(tokens)-1, num_layers, moe_router_topk]` 的整数专家编号，包含 prompt 和被 loss mask 屏蔽的上下文。只有真实 MoE 层参与重放。缺失、越界或重复的 top-k 编号会在校验时被拒绝。末尾无预测目标的 token 和组批 padding 单独补齐。归档缺少路由时应重新采集带路由的轨迹。使用 Straw 存储时，可通过 `--routing-replay-prefetch-microbatches` 控制本地磁盘预读，这与跨批生成预取独立。
 
 使用无容量丢弃的 top-k 路由，关闭 `--moe-router-fusion`，不使用 sinkhorn 或 quantile balancing。整层重计算在反向再次重放路由，`MOPD_RECOMPUTE=selective` 的 `moe_act` 和 `none` 只在前向重放。每次优化器更新前校验各层的路由消费次数。重放缓存只在当前批次内有效。
 
@@ -122,14 +130,33 @@ R3 每个样本需要 `[len(tokens)-1, num_layers, moe_router_topk]` 的整数�
 python -m pytest tests/test_opd_routing.py tests/test_opd_ep.py
 python -m pytest tests/test_full_vocab_opd.py tests/test_opd_runtime.py tests/test_opd_tp.py \
   tests/test_opd_megatron_integration.py tests/test_opd_training_step.py tests/test_opd_teacher_server.py
-python -m slime.opd.benchmark --rows 512 --hidden-size 2048 --vocab-size 248320 --chunk-tokens 256
-torchrun --standalone --nproc-per-node=2 -m slime.opd.benchmark --hidden-size 4096 --chunk-tokens 512
+python -m slime.opd.benchmark --compare-backward --rows 1024 --chunk-tokens 512 --rounds 7
+torchrun --standalone --nproc-per-node=4 -m slime.opd.benchmark --compare-backward --rows 1024 --chunk-tokens 512 --rounds 7
 ```
 
-基准包含两个 head、KL、重算、student dH/dW，预热后计时并报告显存。它不包含主干、rollout、teacher prefill、网络与权重发布，不能当作完整训练 tokens/s。
+基准默认使用前向求梯度，单测重算路径加 `--no-fused-backward`。用 `--compare-backward` 在同一组输入上交替计时，报告每轮最慢 rank 的耗时、中位数、工作区和跨 rank 最大绝对误差。基准只包含两个 head、KL 和学生梯度计算。测量 learner 时，固定学生初始权重、教师和带路由的回放文件，只切换 `opd.fused_backward`。验证每轮 `opd/workload_hash` 相同并排除预热轮，再对比 `perf/opd_head_loss_s` 和 `perf/opd_learner_compute_s`。哈希覆盖 token、掩码、响应长度和领域，路由编号需另行核对。
 
-本机 A100 已验证 dense 对照、TileLang、TP/SP、Megatron `main_grad`、共享/非共享 head、真实独立 teacher 服务。尚无四节点网络、真实三个模型训练或 H100 实测。H100 按真实 CUDA target 编译同一 kernel，不自动开启 FP8。
+### 前向求梯度的本机测量
 
-本次验证共 92 项通过：34 项新增 MOPD 测试（含 TP=1/2 独立服务）及 58 项既有回归测试；另通过 Ruff、启动脚本语法和 `git diff --check`。独立服务测试使用临时生成的小型 HF 模型，梯度集成测试使用小型 Megatron GPT，不能替代真实 Qwen 混合注意力/MoE 模型的端到端验收。
+共享 A100-SXM4-80GB，BF16 投影，FP32 主梯度，1024 行，`chunk_tokens=512`。每轮连续执行 5 次前后向，交替顺序测 7 轮。TP=4 使用完整目标 head 尺寸。单卡只剩约 4 GiB，分两组分别保留目标隐藏维度和目标词表大小。
+
+| 后端 | TP | H | V | 重算 | 前向求梯度 | 耗时下降 | 两种路径每卡词表工作区 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| TileLang | 4 | 2048 | 248320 | 17.72 ms | 12.92 ms | 27.1% | 121.25 MiB |
+| TileLang | 1 | 2048 | 62080 | 16.90 ms | 12.98 ms | 23.2% | 121.25 MiB |
+| TileLang | 1 | 384 | 248320 | 20.84 ms | 17.12 ms | 17.9% | 485 MiB |
+| Torch | 4 | 2048 | 248320 | 35.39 ms | 26.60 ms | 24.8% | 303.125 MiB |
+| Torch | 1 | 2048 | 62080 | 33.89 ms | 26.47 ms | 21.9% | 303.125 MiB |
+
+五组输入的逐行 KL、学生 hidden 梯度和 head 主梯度最大绝对差均为 0。工作区统计只计算持久词表缓冲。TileLang 的分配峰值持平。Torch 的分配峰值增加约 3.98 MiB，前向计算统计量时已分配保存 `dH` 的空间。
+
+本机另用单层 Qwen3 MoE 小模型跑 R3 离线回放。学生 H=128、V=16384、4 个专家、top-2、EP=2，教师为独立 Megatron 服务。160 条轨迹由初始 Hugging Face 学生生成，生成时记录路由。两次回放的 20 个批次逐一匹配 `workload_hash`，每批 KL 的 token 均值完全一致。排除前两批，剩余 73728 个监督 token 的每批平均耗时如下。
+
+| 指标 | 重算 | 前向求梯度 | 耗时下降 |
+| --- | ---: | ---: | ---: |
+| `perf/opd_head_loss_s` | 6.26 ms | 4.08 ms | 34.8% |
+| `perf/opd_learner_compute_s` | 573.21 ms | 569.69 ms | 0.6% |
+
+低显存条件下梯度收尾阶段平均每批约 490 ms，包含框架的缓存清理。learner 耗时中位数从 563.27 ms 变为 567.33 ms。这里无法确认整步有稳定提速。结果仅覆盖小模型训练端和固定轨迹，线上 SGLang 采集及完整 19B-A3B 仍需单独验证。
 
 当前要求纯文本、BF16、无 bias 的 head、PP=CP=1。拒绝 VPP、MTP、FP8、partial rollout 等未适配组合。teacher 每副本常驻一个主干，数量受 GPU 容量限制，没有 CPU/NVMe 主干换入换出。权重发布复用原实现，尚非双 snapshot 完全异步 publisher。固定 workspace 覆盖大型 OPD vocabulary 临时张量，不代表整个框架零动态分配。

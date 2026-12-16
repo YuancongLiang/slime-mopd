@@ -44,7 +44,7 @@ LEARNER_NODES=1 LEARNER_GPUS_PER_NODE=8 ROLLOUT_GPUS=8 ROLLOUT_TP=8 ROLLOUT_EP=8
   MOPD_RECOMPUTE=full bash examples/on_policy_distillation/run-full-vocab.sh --use-rollout-routing-replay "${offload[@]}"
 ```
 
-上面的同步示例使用 R3，要求 `opd.prefetch_rollouts: false`。SGLang 返回学生实际选择的全局专家编号，训练端按打包顺序和 SP 分片对齐。教师 EP 与学生 EP 各自独立。若生成端不返回专家编号，可选训练端 R2，具体见[同步路由重放](full-vocab-mopd.md#同步-moe-学生的路由重放)。
+上面的同步示例使用 R3，要求 `opd.prefetch_rollouts: false`。SGLang 返回学生实际选择的全局专家编号，训练端按打包顺序和 SP 分片对齐。教师 EP 与学生 EP 各自独立。回放时需要保留生成端的专家编号，具体见[同步路由重放](full-vocab-mopd.md#同步-moe-学生的路由重放)。
 
 - `MOPD_RECOMPUTE=full` 保留原有整层重计算，显存紧张时先用它。`selective` 使用 Megatron 的 `moe_act`，需支持该选项的 grouped GEMM 专家，能避免因整层重算而重复的 token 分发和合并。`none` 关闭脚本配置的重计算。
 - `MOPD_DISPATCHER=preset` 沿用模型预设。上述预设使用 `alltoall`。训练、回放和教师进程都能单独选择 `alltoall` 或 `deepep`。后者使用 Megatron flex dispatcher，需要与硬件和环境匹配的 DeepEP。切换时保留相同的重计算模式。

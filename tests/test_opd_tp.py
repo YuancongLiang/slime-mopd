@@ -43,6 +43,28 @@ def _worker(rank, world, rendezvous, valid, cuda):
         torch.testing.assert_close(actual, expected, **tolerance)
         torch.testing.assert_close(actual_dh, dh, **tolerance)
         torch.testing.assert_close(actual_dw, dw.chunk(world)[rank], **tolerance)
+        local.main_grad = torch.zeros_like(local, dtype=torch.float32 if cuda else dtype)
+        local.zero_out_wgrad = True
+        gradients = []
+        for fused in (False, True):
+            local.main_grad.zero_()
+            values = fused_linear_reverse_kl(
+                h,
+                local,
+                th,
+                teacher_local,
+                tp_group=dist.group.WORLD,
+                vocab_size=valid,
+                chunk_tokens=4,
+                backend="tilelang" if cuda else "torch",
+                accumulate_main_grad=True,
+                row_weights=torch.ones_like(actual) if fused else None,
+            )
+            grad, _ = torch.autograd.grad(values.sum(), (h, local))
+            torch.testing.assert_close(values, actual, rtol=0, atol=0)
+            torch.testing.assert_close(grad, actual_dh, rtol=0, atol=0)
+            gradients.append(local.main_grad.clone())
+        torch.testing.assert_close(*gradients, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 

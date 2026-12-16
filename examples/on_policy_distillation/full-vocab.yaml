@@ -2,6 +2,7 @@ schema_version: 1
 opd:
   backend: tilelang
   chunk_tokens: 256
+  fused_backward: true  # Set to false to recompute projections in backward.
   coefficient: 1.0
   student_temperature: 1.0
   teacher_temperature: 1.0

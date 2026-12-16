@@ -43,6 +43,7 @@ def _ep_worker(rank, rendezvous, world, replay):
     mpu.initialize_model_parallel(**mesh)
     dp_rank = mpu.get_data_parallel_rank()
     tp_rank = mpu.get_tensor_model_parallel_rank()
+    torch.manual_seed(123)
     tensor_parallel.model_parallel_cuda_manual_seed(123)
     try:
         options = dict(
@@ -174,6 +175,7 @@ def _ep_worker(rank, rendezvous, world, replay):
             actor.fill_routing_replay = MegatronTrainRayActor.fill_routing_replay.__get__(actor)
             replay_context = student_replay(actor, [iterator], [2], data)
 
+        active_ranks = torch.zeros(world, dtype=torch.bool, device="cuda")
         with replay_context, ep_targets(args, student, data):
             for i in range(2):
                 batch = get_batch(iterator, list(data), pad_multiplier=4)
@@ -217,7 +219,7 @@ def _ep_worker(rank, rendezvous, world, replay):
                 expected.backward()
                 reference.finish_grad_sync()
                 torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
-                expert_norm = 0
+                norms = torch.zeros(2, device="cuda")
                 for (name, param), ref in zip(
                     student.module.named_parameters(), reference.module.parameters(), strict=True
                 ):
@@ -229,8 +231,19 @@ def _ep_worker(rank, rendezvous, world, replay):
                         msg=lambda message, n=name: f"{n}: {message}",
                     )
                     if ".experts." in name:
-                        expert_norm += param.main_grad.abs().sum().item()
-                assert expert_norm > 0
+                        norms[0] += param.main_grad.abs().sum()
+                        norms[1] += ref.main_grad.abs().sum()
+                # A final-layer expert can receive only masked rows. Compare
+                # activity with the materialized reference on every EP rank
+                # before entering the next collective.
+                all_norms = norms.new_empty(world, 2)
+                dist.all_gather_into_tensor(all_norms, norms.unsqueeze(0))
+                active, reference_active = (all_norms > 0).unbind(1)
+                assert active.any() and torch.equal(active, reference_active)
+                active_ranks |= active
+        if replay:
+            # The explicit routes cover all four experts over both batches.
+            assert active_ranks.all()
         assert seen.count("/head") == int(dp_rank == 0)
         assert len([x for x in seen if x.startswith("/result/")]) == (2 if tp_rank == 0 else 0)
         assert not hasattr(runtime, "lookahead")
