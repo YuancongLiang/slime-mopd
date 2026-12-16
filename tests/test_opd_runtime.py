@@ -28,12 +28,13 @@ def test_teacher_architecture_pin_keeps_token_and_shape_checks():
         "head_hash": "d" * 64,
     }
     verify_info(info, "teacher", teacher, student)
+    verify_info(info | {"hidden_size": 4096}, "teacher", teacher, student)
     with pytest.raises(ValueError, match="model_hash mismatch"):
         verify_info(info, "teacher", {"version": "v1"}, student)
     for key, value in {
         "model_hash": "e" * 64,
         "tokenizer_hash": "f" * 64,
-        "hidden_size": 4096,
+        "hidden_size": -1,
         "vocab_size": 128,
     }.items():
         with pytest.raises(ValueError, match=f"{key} mismatch"):
@@ -470,7 +471,7 @@ def test_ep_lanes_pack_independently_and_return_an_idle_suffix():
 
 @pytest.mark.parametrize(
     "key,default",
-    [("ep_share_heads", True), ("ep_align_microbatches", False), ("ep_prefetch_hidden", False), ("fused_backward", True)],
+    [("ep_share_heads", True), ("ep_align_microbatches", False), ("hidden_prefetch", True), ("fused_backward", True)],
 )
 def test_execution_options_are_performance_only(tmp_path, key, default):
     path, config = config_file(tmp_path)
@@ -485,45 +486,46 @@ def test_execution_options_are_performance_only(tmp_path, key, default):
         load_config(path)
 
 
-def test_ep_sharing_falls_back_to_lru_if_registry_exceeds_budget():
-    from slime.opd.expert_parallel import share_frozen_heads
+def test_legacy_ep_prefetch_config_migrates_without_changing_sampler(tmp_path):
+    path, raw = config_file(tmp_path)
+    original = load_config(path)
+    raw["opd"]["ep_prefetch_hidden"] = False
+    path.write_text(yaml.safe_dump(raw))
+    migrated = load_config(path)
+    assert migrated["hidden_prefetch"] is False and "ep_prefetch_hidden" not in migrated
+    assert migrated["sampling_fingerprint"] == original["sampling_fingerprint"]
+    raw["opd"]["hidden_prefetch"] = True
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="Use only hidden_prefetch"):
+        load_config(path)
 
-    runtime = Namespace(cfg={"teachers": {"a": {}, "b": {}}, "head_cache_bytes": 63})
-    # No distributed process group or target fetch is needed for the fallback.
-    share_frozen_heads(runtime, [{}], torch.empty(4, 4, dtype=torch.bfloat16), 0, None, None)
-    assert not hasattr(runtime, "shared_heads")
 
+def test_ep_sharing_falls_back_to_lru_if_registry_exceeds_budget(monkeypatch):
+    from slime.opd import expert_parallel
 
-def test_ep_lookahead_checks_order_and_cancels_pending_waits():
-    from threading import Event
-
-    from slime.opd.expert_parallel import HiddenLookahead
-
-    waiting = Event()
-
-    def hidden(target, tokens, length, *, cancelled):
-        if tokens[0] == 1:
-            waiting.set()
-            assert cancelled.wait(timeout=5)
-        return torch.zeros(length, 3)
-
-    targets = [{"request_id": "a"}, {"request_id": "b"}]
-    data = dict(
-        micro_batch_indices=[[0], [1]],
-        opd_targets=targets,
-        response_lengths=[1, 1],
-        _opd_cpu_inputs=[(torch.tensor([0, 1]), None), (torch.tensor([1, 2]), None)],
+    registry = {name: {"version": "1"} for name in "ab"}
+    runtime = Namespace(
+        cfg={"teachers": registry, "head_cache_bytes": 63}, heads={}, info=lambda target: {"hidden_size": 4}
     )
-    loader = HiddenLookahead(Namespace(hidden=hidden), data)
-    try:
-        loader.advance()
-        with pytest.raises(ValueError, match="order"):
-            loader.consume(targets[1:])
-        loader.advance()
-        assert waiting.wait(timeout=5)
-    finally:
-        loader.close()
-    assert loader.future.result()[0][0] == "b"
+    monkeypatch.setattr(expert_parallel, "_reports", lambda value, control: [value])
+    targets = [dict(teacher_id=name, version="1") for name in registry]
+    # Both individual 4 x 4 BF16 shards fit. Their union does not.
+    expert_parallel.share_frozen_heads(runtime, targets, torch.empty(4, 2, dtype=torch.bfloat16), 0, None, None)
+    assert runtime.head_sharing_disabled and not hasattr(runtime, "shared_heads")
+
+
+@pytest.mark.parametrize("key", ["hidden_prefetch_bytes", "hidden_prefetch_per_endpoint"])
+def test_hidden_prefetch_limits(tmp_path, key):
+    path, raw = config_file(tmp_path)
+    original = load_config(path)
+    for bad in [0, -1, 1.5, True]:
+        raw["opd"][key] = bad
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match=key):
+            load_config(path)
+    raw["opd"][key] = 42
+    path.write_text(yaml.safe_dump(raw))
+    assert load_config(path)["sampling_fingerprint"] == original["sampling_fingerprint"]
 
 
 def test_mopd_mesh_and_recompute_launcher_options():

@@ -277,9 +277,10 @@ class PipelineMetrics:
                 "opd/benchmark_id": getattr(self.args, "opd_benchmark_id", None),
                 "opd/gpu": learner.get("gpu"),
                 "opd/replay": bool(self.args.load_debug_rollout_data),
+                "opd/hidden_prefetch": config.get("hidden_prefetch") if objective == "full_vocab_reverse_kl" else None,
                 "opd/ep_options": {
                     k: config[k]
-                    for k in ("ep_align_microbatches", "ep_prefetch_hidden", "ep_share_heads")
+                    for k in ("ep_align_microbatches", "ep_share_heads")
                     if k in config
                 },
                 "opd/conditions": {

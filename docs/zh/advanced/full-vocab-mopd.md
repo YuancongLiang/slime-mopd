@@ -64,6 +64,33 @@ CUDA_VISIBLE_DEVICES=0 bash examples/on_policy_distillation/serve-hidden.sh
 
 loss 按完整 rollout 的有效 response token 数归一化，再沿用 Slime 的全局 batch/梯度累积缩放。跨片段的完整 rollout 保持 `rollout_mask_sums` 分母。
 
+## 不同宽度的教师
+
+每个教师的 `hidden_size` 取自自己的 `GET /info`。同一微批可以同时使用 2048 维学生、4096 维教师 A 和 5120 维教师 B。每组教师 hidden 与自己的冻结 head 相乘，学生和教师在相同的词表上计算 KL，无需在两个 hidden 空间之间加投影层。
+
+接入不同架构时，将核对过的教师 `model_hash` 填入 `opd.teachers.<教师名>.model_hash`，值为教师模型配置的 64 位小写十六进制 SHA256。省略该字段时按学生模型配置和宽度校验。所有教师必须与学生共享 tokenizer 和有效词表，同一教师的同版本副本必须有相同的宽度和 `head_hash`。替换教师服务实现时沿用上面的 HTTP 接口和 BF16 safetensors 格式。
+
+TP 组长按教师分组，将有效行写入一个扁平缓冲区。各 rank 先核对请求、行索引、分组宽度及下载错误，再做一次 TP 广播，随后按各组的实际宽度恢复二维视图。冻结 head 缓存至少需要容纳同一微批所有不同教师的分片，BF16 下所需字节数为 `2 × 每卡词表行数 × 各教师宽度之和`。
+
+## Learner 整批预取
+
+以下为 `opd` 下的默认设置，适用于稠密模型和 MoE。
+
+```yaml
+opd:
+  hidden_prefetch: true
+  hidden_prefetch_bytes: 536870912
+  hidden_prefetch_per_endpoint: 4
+```
+
+每个 TP 组长在收到排好微批次的 CPU 数据后，按 `micro_batch_indices` 启动本 DP rank 当前 rollout 的请求。预取可跨多个 optimizer step，独立于下一批采样开关 `prefetch_rollouts`。同步 R3 训练可保持 `prefetch_rollouts: false`。自定义后处理导致 `_opd_cpu_inputs` 缺失时使用同步取数。请求顺序、掩码或宽度不符会报错。旧配置 `ep_prefetch_hidden` 仍可单独使用，加载时会提示迁移。
+
+独立进程负责 HTTP、重试和解析。每个进程对同一个 endpoint 默认最多发出 4 个并发请求，总并发上限 16，滑动窗口最多 32 条样本。404 触发带 `learner_request` 的重提，轮询间隔从 5 ms 指数退避至 200 ms。读完并通过校验的请求由后台分批释放，沿用逐 ID 的 DELETE 接口。
+
+每个 TP 组长按需注册最多 512 MiB 的共享主机内存，跨 rollout 复用。只保存掩码非零的监督行，网络仍传输完整响应。预算可以小于一个微批，至少要容纳最大的单条监督数据，即 `2 × 有效行数 × 对应教师宽度` 字节。HTTP 临时缓冲、请求元数据和冻结 head 另计。侧流提前拷贝至多一个微批，计算流按事件接收，DMA 完成后才复用主机区间。checkpoint 保留训练进度和教师身份，恢复时按当前排程重建预取队列。
+
+排查等待时先看 `perf/opd_target_wait_s`，它记录消费端等待结果的时间。并行下载的 `perf/opd_hidden_download_s` 可相互重叠。用 `perf/opd_hidden_prefetch_queue_depth_max`、`perf/opd_hidden_prefetch_inflight_bytes_max` 和 `perf/opd_hidden_prefetch_pinned_bytes_max` 检查窗口大小。`perf/opd_hidden_prefetch_lead_s_mean` 衡量数据在主机就绪到消费的提前量，`perf/opd_hidden_prefetch_fallbacks` 记录缺少 CPU 输入的回退次数。
+
 ## 启动训练
 
 Ray 集群和所有 teacher 服务就绪后，从仓库根目录运行：

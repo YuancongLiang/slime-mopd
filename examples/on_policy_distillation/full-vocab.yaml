@@ -11,14 +11,18 @@ opd:
   max_context_tokens: 32768
   timeout_seconds: 1800
   prefetch_rollouts: false
+  hidden_prefetch: true
+  hidden_prefetch_bytes: 536870912  # Maximum registered host memory per TP leader.
+  hidden_prefetch_per_endpoint: 4
   # MoE learners with EP > 1. See docs/zh/advanced/mopd-ep.md.
   ep_share_heads: true
   ep_align_microbatches: false
-  ep_prefetch_hidden: false
   max_policy_lag_optimizer_steps: 1
   teachers:
     math_rl:
       version: math-step-1000
+      # For a different teacher architecture, pin its verified /info model_hash here.
+      # model_hash: "<64 lowercase SHA256 hex characters>"
       endpoints: [http://teacher-t0:7999]
     code_rl:
       version: code-step-1000

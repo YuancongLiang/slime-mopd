@@ -202,3 +202,23 @@ def test_fused_backward_guards_and_mismatched_upstream():
     with pytest.raises(RuntimeError, match="upstream mismatch"):
         values.backward(torch.zeros_like(values))
     assert torch.equal(w.main_grad, accumulated) and w.grad is None and h.grad is None
+
+
+def test_teacher_wider_than_student():
+    torch.manual_seed(67)
+    h = torch.randn(7, 8, dtype=torch.float64, requires_grad=True)
+    w = torch.randn(64, 8, dtype=torch.float64, requires_grad=True)
+    th = torch.randn(7, 24, dtype=torch.float64)
+    tw = torch.randn(64, 24, dtype=torch.float64)
+    weights = torch.randn(7, dtype=torch.float64)
+    p, q = (h @ w[:61].T).log_softmax(-1), (th @ tw[:61].T).log_softmax(-1)
+    expected = (p.exp() * (p - q)).sum(-1)
+    dh, dw = torch.autograd.grad(expected, (h, w), weights)
+    w.main_grad = torch.zeros_like(w)
+    actual = fused_linear_reverse_kl(
+        h, w, th, tw, vocab_size=61, chunk_tokens=3, accumulate_main_grad=True, row_weights=weights
+    )
+    actual.backward(weights)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(h.grad, dh)
+    torch.testing.assert_close(w.main_grad, dw)

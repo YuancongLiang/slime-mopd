@@ -85,6 +85,7 @@ def test_teacher_transfer_and_cache_metrics(monkeypatch):
         "timeout_seconds": 5,
     }
     runtime.identity, runtime.infos, runtime.teacher_hashes, runtime.heads = identity, {}, {}, OrderedDict()
+    runtime.teacher_widths = {}
     try:
         with httpx.Client(timeout=5, trust_env=False) as client:
             runtime.client = client

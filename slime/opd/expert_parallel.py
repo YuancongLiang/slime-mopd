@@ -1,8 +1,6 @@
 """Overlap MOPD target I/O with EP work, without routing vocabulary tensors through experts."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from threading import Event
 
 import torch.distributed as dist
 
@@ -25,9 +23,7 @@ def share_frozen_heads(runtime, targets, weight, tp_rank, dp_group, control):
     output shards. Expert groups may contain different vocabulary shards.
     """
     registry = runtime.cfg["teachers"]
-    if len(registry) * weight.numel() * weight.element_size() > runtime.cfg["head_cache_bytes"]:
-        # An LRU working set differs per rank. Keep individual demand loading
-        # when warming the complete registry could trigger eviction.
+    if getattr(runtime, "head_sharing_disabled", False):
         return
     warmed = getattr(runtime, "shared_heads", set())
     if len(warmed) == len(registry):
@@ -53,6 +49,27 @@ def share_frozen_heads(runtime, targets, weight, tp_rank, dp_group, control):
     if not needed:
         return
 
+    # Heterogeneous heads use the teacher's width on every DP receiver.
+    # Agree on shapes and admission before allocating or broadcasting.
+    widths, error = {}, None
+    try:
+        for name, target in needed.items():
+            widths[name] = runtime.info(target)["hidden_size"]
+    except Exception as exc:
+        error = repr(exc)
+    required = sum(widths.values()) * weight.shape[0] * weight.element_size()
+    used = sum(shard.nbytes for shard in runtime.heads.values())
+    reports = _reports((error, widths, required + used > runtime.cfg["head_cache_bytes"]), control)
+    if errors := [err for err, _, _ in reports if err]:
+        raise ValueError(f"Inconsistent teacher head hashes or invalid teacher info: {errors}")
+    if any(peer != widths for _, peer, _ in reports):
+        raise ValueError("Inconsistent teacher widths across EP peers")
+    if any(over for _, _, over in reports):
+        # Once the union stops fitting, each rank can evict different heads.
+        # Never rely on the previous shared set after entering LRU mode.
+        runtime.head_sharing_disabled = True
+        return
+
     leader = dist.get_rank(dp_group) == 0
     shards, hashes, error = {}, {}, None
     try:
@@ -62,7 +79,7 @@ def share_frozen_heads(runtime, targets, weight, tp_rank, dp_group, control):
                 shards[name] = runtime.head(target, weight, tp_rank)
                 hashes[name] = runtime.teacher_hashes[name, target["version"]]
             else:
-                shards[name] = weight.new_empty(weight.shape)
+                shards[name] = weight.new_empty(weight.shape[0], widths[name])
                 pinned = runtime.teacher_hashes.get((name, target["version"]))
                 if pinned is not None:
                     hashes[name] = pinned
@@ -89,48 +106,6 @@ def share_frozen_heads(runtime, targets, weight, tp_rank, dp_group, control):
             runtime.heads[name, version, hashes[name], tp_rank, weight.shape[0]] = shard
             collector.add("head_dp_received_bytes", shard.nbytes)
     runtime.shared_heads = warmed | set(needed)
-
-
-class HiddenLookahead:
-    """One CPU microbatch in flight per TP group, in Megatron iterator order."""
-
-    def __init__(self, runtime, data):
-        self.runtime = runtime
-        self.data = data
-        self.schedule = iter(data["micro_batch_indices"])
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opd-hidden")
-        self.future = None
-        self.cancelled = Event()
-
-    def _read(self, indices):
-        results = []
-        for i in indices:
-            target = self.data["opd_targets"][i]
-            tokens, _ = self.data["_opd_cpu_inputs"][i]
-            length = self.data["response_lengths"][i]
-            hidden = self.runtime.hidden(target, tokens.tolist(), length, cancelled=self.cancelled)
-            results.append((target["request_id"], hidden))
-        return results
-
-    def advance(self):
-        indices = next(self.schedule, None)
-        if indices is not None:
-            self.future = self.pool.submit(self._read, indices)
-
-    def consume(self, targets):
-        future, self.future = self.future, None
-        if future is None:
-            raise RuntimeError("MOPD lookahead exhausted before the training schedule")
-        with get_collector().time("target_wait"):
-            results = future.result()
-        if [key for key, _ in results] != [t["request_id"] for t in targets]:
-            raise ValueError("MOPD lookahead order differs from the training schedule")
-        get_collector().add("hidden_prefetched_samples", len(results))
-        return [hidden for _, hidden in results]
-
-    def close(self):
-        self.cancelled.set()
-        self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _track_load(module, data, stack):
@@ -181,16 +156,4 @@ def ep_targets(args, model, data):
         )
     with ExitStack() as stack:
         _track_load(module, data, stack)
-        # Custom postprocessors may change tokens. Only prefetch when the
-        # original CPU inputs are also the final training inputs.
-        if (
-            tp_rank == 0
-            and runtime.cfg["ep_prefetch_hidden"]
-            and "_opd_cpu_inputs" in data
-            and len(data["micro_batch_indices"]) > 1
-        ):
-            runtime.lookahead = HiddenLookahead(runtime, data)
-            stack.callback(runtime.lookahead.close)
-            stack.callback(delattr, runtime, "lookahead")
-            runtime.lookahead.advance()
         yield

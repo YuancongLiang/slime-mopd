@@ -16,16 +16,22 @@ def _check_packed_targets(rank, group, weight):
     from slime.opd.megatron import _load_targets
 
     head_calls = []
+    widths = {"a": 48, "b": 24}
 
-    def head(target, weight, rank):
+    def head(target, weight, rank, *, reserved_bytes):
         head_calls.append(target["teacher_id"])
-        return weight
+        assert reserved_bytes == (0 if target["teacher_id"] == "a" else weight.shape[0] * widths["a"] * 2)
+        return weight.new_empty(weight.shape[0], widths[target["teacher_id"]])
 
     def hidden(target, tokens, length):
         assert rank == 0
-        return torch.arange(tokens[0], tokens[0] + length, dtype=torch.bfloat16)[:, None].expand(-1, 32)
+        values = torch.arange(tokens[0], tokens[0] + length, dtype=torch.bfloat16)
+        return values[:, None].expand(-1, widths[target["teacher_id"]])
 
-    runtime = Namespace(head=head, hidden=hidden)
+    runtime = Namespace(
+        head=head, hidden=hidden, cfg={"head_cache_bytes": 1 << 20, "teachers": {"a": {}, "b": {}}},
+        teacher_hashes={("a", "1"): "a" * 64, ("b", "1"): "b" * 64},
+    )
     masks = [torch.tensor([1, 0, 1]), torch.tensor([1, 0]), torch.tensor([0, 1])]
     inputs = [(torch.arange(4 * i, 4 * i + 4), mask) for i, mask in enumerate(masks)]
     batch = {
@@ -36,12 +42,22 @@ def _check_packed_targets(rank, group, weight):
     }
     a, b = _load_targets(runtime, batch, weight, group, rank)
     assert head_calls == ["a", "b"]
+    assert a[1].shape == (3, 48) and b[1].shape == (1, 24)
     assert a[0].tolist() == [0, 2, 10] and a[1][:, 0].tolist() == [0, 2, 9]
     assert b[0].tolist() == [5] and b[1][:, 0].tolist() == [4]
     for mask in masks:
         mask.zero_()
     groups = _load_targets(runtime, batch, weight, group, rank)
     assert all(len(rows) == len(values) == 0 for rows, values, _ in groups)
+    widths["a"] += rank
+    with pytest.raises(ValueError, match="Mismatched teacher"):
+        _load_targets(runtime, batch, weight, group, rank)
+    widths["a"] -= rank
+    if rank:
+        runtime.teacher_hashes["a", "1"] = "c" * 64
+    with pytest.raises(ValueError, match="Mismatched teacher"):
+        _load_targets(runtime, batch, weight, group, rank)
+    runtime.teacher_hashes["a", "1"] = "a" * 64
     masks[0][0] = rank
     with pytest.raises(ValueError, match="Mismatched teacher"):
         _load_targets(runtime, batch, weight, group, rank)
@@ -167,14 +183,14 @@ def test_mixed_teachers_and_scheduled_rollout_weights(monkeypatch):
         recompute_loss_function=False,
         context_parallel_size=1,
     )
-    heads = {name: torch.randn_like(layer.weight) * 0.1 for name in cfg["teachers"]}
-    teacher = torch.randn(3, 3, 16)
+    heads = {"a": torch.randn(128, 32) * 0.1, "b": torch.randn(128, 24) * 0.1}
+    teacher = [torch.randn(3, heads[name].shape[1]) for name in "aba"]
     runtime = Namespace(
         cfg=cfg,
         identity={"vocab_size": 119},
         heads=heads,
-        head=lambda target, w, rank: heads[target["teacher_id"]],
-        hidden=lambda target, tokens, length: teacher[tokens[0], :length],
+        head=lambda target, w, rank, **kw: heads[target["teacher_id"]],
+        hidden=lambda target, tokens, length: teacher[tokens[0]][:length],
         workspace=Workspace(),
     )
     model = Namespace(output_layer=layer, share_embeddings_and_output_weights=False, _opd_targets=runtime)

@@ -48,18 +48,25 @@ def load_config(path):
         "prefetch_rollouts": False,
         "sync_policy_binding": False,
         "ep_share_heads": True,
-        "ep_prefetch_hidden": False,
+        "hidden_prefetch": True,
+        "hidden_prefetch_bytes": 512 * 1024**2,
+        "hidden_prefetch_per_endpoint": 4,
         "ep_align_microbatches": False,
         "max_policy_lag_optimizer_steps": 1,
     }
+    if isinstance(cfg, dict) and "ep_prefetch_hidden" in cfg:
+        if "hidden_prefetch" in cfg:
+            raise ValueError("Use only hidden_prefetch, replacing ep_prefetch_hidden")
+        logging.getLogger(__name__).warning("ep_prefetch_hidden is deprecated; use hidden_prefetch")
+        cfg["hidden_prefetch"] = cfg.pop("ep_prefetch_hidden")
     _keys(cfg, {*defaults, "teachers", "domains", "placement"}, "opd")
     cfg = defaults | cfg
     if cfg["backend"] not in {"torch", "tilelang"}:
         raise ValueError("OPD backend must be torch or tilelang")
-    for key in ("chunk_tokens", "head_cache_bytes", "max_context_tokens"):
+    for key in ("chunk_tokens", "head_cache_bytes", "max_context_tokens", "hidden_prefetch_bytes", "hidden_prefetch_per_endpoint"):
         _positive(cfg[key], key, integer=True)
     _positive(cfg["max_policy_lag_optimizer_steps"], "max_policy_lag_optimizer_steps", integer=True, zero=True)
-    for key in ("fused_backward", "ep_share_heads", "ep_prefetch_hidden", "ep_align_microbatches"):
+    for key in ("fused_backward", "ep_share_heads", "hidden_prefetch", "ep_align_microbatches"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if type(cfg["prefetch_rollouts"]) is not bool:

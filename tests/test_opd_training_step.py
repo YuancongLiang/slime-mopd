@@ -129,7 +129,7 @@ def _step_worker(rank, rendezvous, tied):
         runtime = Targets.__new__(Targets)
         runtime.cfg, runtime.identity = cfg, identity
         runtime.client = httpx.Client(timeout=10, trust_env=False)
-        runtime.infos, runtime.teacher_hashes = {}, {}
+        runtime.infos, runtime.teacher_hashes, runtime.teacher_widths = {}, {}, {}
         from collections import OrderedDict
 
         runtime.heads = OrderedDict()

@@ -66,13 +66,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 TEACHER_TP=1 TEACHER_EP=4 TEACHER_ETP=1 \
 
 ## 训练端调优
 
-[示例 YAML](../../../examples/on_policy_distillation/full-vocab.yaml) 的 `opd` 下有三个选项，仅在全词表 MOPD 且 EP 大于 1 时生效。
+[示例 YAML](../../../examples/on_policy_distillation/full-vocab.yaml) 中的 `opd.hidden_prefetch` 默认开启，稠密模型和 MoE 都能按整批预取。并发、内存预算和不同教师宽度的设置见[全词表 MOPD](full-vocab-mopd.md)。以下两个选项仅在全词表 MOPD 且 EP 大于 1 时生效。
 
 | 选项 | 默认 | 适用情况 |
 | --- | --- | --- |
-| `ep_share_heads` | 开 | 当缓存能容纳全部注册教师且 DP 大于 1 时，首次使用的教师每个 TP 分片只下载一次，再广播给同分片的 DP 同伴。缓存不足时自动使用原有按需 LRU。共享减少外部下载，每卡仍保留自己的副本。 |
+| `ep_share_heads` | 开 | DP 大于 1 时，首次使用的教师每个 TP 分片只下载一次，再广播给同分片的 DP 同伴。按各教师的实际宽度检查累计缓存需求，容量不足时切换至各卡按需 LRU。每卡仍保留自己的副本。 |
 | `ep_align_microbatches` | 关 | 同一步内各 rank 按已有微批次的输入 token 数降序对齐。保留样本归属、拼批边界和每次更新所含的轨迹。累加顺序变化可能产生浮点差异。 |
-| `ep_prefetch_hidden` | 关 | TP 组长在 CPU 上提前取下一微批次的目标，适合教师等待明显的情况。自定义后处理导致原始 CPU 输入不可用时回退同步加载。预取只覆盖当前训练批次，独立于 `prefetch_rollouts`。 |
 
 检查 `opd_metrics.jsonl` 的稳态记录，用同一组 `opd/workload_hash` 和相同有效 token 数对照。用有效 token 总数除以总秒数衡量吞吐。重点查看 `perf/opd_target_wait_s`、`perf/opd_peak_allocated_gib`、`perf/opd_head_download_bytes` 和 `perf/opd_head_dp_received_bytes`。后两项分别表示 HTTP 传入字节和 DP 广播接收字节。
 
@@ -80,6 +79,21 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 TEACHER_TP=1 TEACHER_EP=4 TEACHER_ETP=1 \
 
 - `perf/opd_ep_input_balance` 统计各微批次逻辑输入 token 数。偏低时先测长度对齐。
 - `perf/opd_ep_routed_balance` 统计各 MoE 层路由后送给本卡专家模块的行数，包含重计算和实际填充。若输入已均衡但这项偏低，检查专家路由分布和 EP 放置。该值只反映卡间负载，不能衡量单卡内不同专家的差异。
+
+## 整批预取的 R3 回放
+
+两张共享 A100 上运行 `run-opd-replay.sh full --use-rollout-routing-replay`。单层 Qwen3 MoE 测试模型，宽度 128，词表 16384，4 个专家、top-2，EP=2、TP=1，TileLang 分块 512。全局批量 64，每卡 6 个微批。教师在本机 HTTP 服务中返回提前计算的真实 BF16 hidden，延迟实验给每个 GET result 额外加 80 ms。每组 20 批的 `workload_hash`、有效 token 数和逐批 KL 均匹配，去掉前两批后计算平均耗时。
+
+| 场景 | 预取 | learner | 目标等待 | 主机峰值 PSS | 单卡峰值 allocated |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 已就绪 | 关 | 915.95 ms | 125.55 ms | 4.934 GiB | 0.13884 GiB |
+| 已就绪 | 开 | 782.82 ms | 0.07 ms | 4.993 GiB | 0.13957 GiB |
+| 加 80 ms | 关 | 3767.38 ms | 2918.66 ms | 4.894 GiB | 0.13884 GiB |
+| 加 80 ms | 开 | 1317.87 ms | 407.04 ms | 4.994 GiB | 0.13957 GiB |
+
+主机峰值为整个任务中两个 learner 及其预取进程的 PSS 采样总和的最大值，采样间隔约 250 ms。显存采用稳态各批 `perf/opd_peak_allocated_gib` 最大值。开启预取后每个组长的注册内存峰值为 4.25 MiB，队列最深 32 条。测量范围覆盖真实训练和 HTTP 拉取，生产教师的实时推理、跨节点网络以及大模型的内存占用需单独评估。
+
+全局批量 8、每卡 2 个微批时，三轮就绪对照的平均目标等待从 14.01 降至 0.16 ms，learner 从 581.85 变为 584.28 ms，慢了 0.42%。其中梯度收尾均值从 477.38 变为 488.17 ms。首轮使用异步逐条释放，后续两轮使用异步分批释放。小批量尚未满足每轮都不变慢的要求。加 80 ms 延迟时，目标等待从 344.76 降至 77.79 ms，learner 从 932.39 降至 627.06 ms。
 
 ## 两张共享 A100 上的测量
 
@@ -95,7 +109,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 TEACHER_TP=1 TEACHER_EP=4 TEACHER_ETP=1 \
 
 另做了两组独立实验，不能跨组比较绝对时间。
 
-- 去掉共享专家、重计算和 permute fusion 后，长度对齐前后为 204.13 和 203.97 ms。在已经对齐的条件下，模拟每条目标等待 8 ms，预取使耗时从 265.23 降至 244.34 ms。目标立即就绪时，预取使耗时升至 226.83 ms。
+- 去掉共享专家、重计算和 permute fusion 后，长度对齐前后为 204.13 和 203.97 ms。历史实验使用已移除的单线程、单微批预取，模拟每条目标等待 8 ms 时耗时从 265.23 降至 244.34 ms，目标立即就绪时升至 226.83 ms。
 - 保留共享专家和选择性重计算，将词表缩至 8192，最长输入缩至 1024，限制 NCCL 缓冲以适应共享卡的剩余显存。all-to-all 为 193.53 ms，DeepEP 为 310.95 ms。此结果只覆盖这组小输入和本机通信设置，跨节点或大模型需独立测试。
 
 两卡和四卡测试覆盖真实 Megatron MoE 主干、词表切分、损失及专家梯度对照。教师测试另启独立进程，与 Hugging Face 模型对照 logits。本地原始脚本和结果保留在 `local/verification-mopd/ep/`，不随 Git 分发。复测正确性可运行以下命令。

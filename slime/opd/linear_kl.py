@@ -255,8 +255,12 @@ def fused_linear_reverse_kl(
     """Passing the exact loss derivative per row enables eager Megatron gradients."""
     if hidden.ndim != 2 or weight.ndim != 2 or hidden.shape[1] != weight.shape[1]:
         raise ValueError("Expected hidden [rows,H] and head [local_vocab,H]")
-    if teacher_hidden.shape != hidden.shape or teacher_weight.shape != weight.shape:
-        raise ValueError("Student and teacher hidden/head shapes must agree")
+    if (
+        teacher_hidden.ndim != 2 or teacher_weight.ndim != 2
+        or teacher_hidden.shape[0] != hidden.shape[0] or teacher_weight.shape[0] != weight.shape[0]
+        or teacher_hidden.shape[1] != teacher_weight.shape[1]
+    ):
+        raise ValueError("Teacher rows and vocabulary must match the student, and teacher hidden/head widths must agree")
     if any(x.device != hidden.device or x.dtype != hidden.dtype for x in (weight, teacher_hidden, teacher_weight)):
         raise ValueError("All linear KL inputs must share device and dtype")
     if teacher_hidden.requires_grad or teacher_weight.requires_grad:

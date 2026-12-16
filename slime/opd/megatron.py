@@ -12,7 +12,7 @@ import torch.distributed as dist
 from slime.observability.opd_metrics import get_collector
 
 from .linear_kl import Workspace, fused_linear_reverse_kl
-from .protocol import model_identity, read_tensor_response, request_id, verify_info
+from .protocol import download_metrics, model_identity, read_tensor_response, request_id, verify_info
 
 
 def unwrap(model):
@@ -74,44 +74,52 @@ class Targets:
         self.identity = model_identity(args.hf_checkpoint)
         self.client = httpx.Client(timeout=self.cfg["timeout_seconds"], trust_env=False)
         self.infos = {}
+        self.teacher_widths = {}
         self.teacher_hashes = {
             (name, item["version"]): item["hash"] for name, item in getattr(args, "_opd_teacher_heads", {}).items()
         }
         self.heads = OrderedDict()
         self.workspace = Workspace()
 
-    def info(self, target):
+    def info(self, target, *, transport=None):
         endpoints = [url.rstrip("/") for url in self.cfg["teachers"][target["teacher_id"]]["endpoints"]]
         if target["endpoint"] not in endpoints:
             # A checkpoint may move to new hosts without changing the frozen teacher identity.
             target["endpoint"] = endpoints[int(target["request_id"][:8], 16) % len(endpoints)]
         endpoint = target["endpoint"]
         if endpoint not in self.infos:
-            response = self.client.get(endpoint + "/info")
-            response.raise_for_status()
-            self.infos[endpoint] = response.json()
+            if transport is not None:
+                self.infos[endpoint] = transport.control("info", endpoint)
+            else:
+                response = self.client.get(endpoint + "/info")
+                response.raise_for_status()
+                self.infos[endpoint] = response.json()
         info = self.infos[endpoint]
         verify_info(info, target["teacher_id"], self.cfg["teachers"][target["teacher_id"]], self.identity)
         if target["version"] != info["version"]:
             raise ValueError("Queued target teacher version changed")
         key = (target["teacher_id"], target["version"])
+        if self.teacher_widths.setdefault(key, info["hidden_size"]) != info["hidden_size"]:
+            raise ValueError("Teacher replicas disagree on hidden width")
         if self.teacher_hashes.setdefault(key, info["head_hash"]) != info["head_hash"]:
             raise ValueError("Teacher replicas advertise different heads for the same immutable version")
         return info
 
-    def head(self, target, weight, rank):
+    def head(self, target, weight, rank, *, reserved_bytes=0):
         collector = get_collector()
         info = self.info(target)
+        count, width = weight.shape[0], info["hidden_size"]
+        required = count * width * 2
+        if required > self.cfg["head_cache_bytes"]:
+            raise ValueError("One frozen head shard exceeds head_cache_bytes")
+        if reserved_bytes + required > self.cfg["head_cache_bytes"]:
+            raise ValueError("Microbatch frozen heads exceed head_cache_bytes; increase budget or reduce packing")
         key = (target["teacher_id"], info["version"], info["head_hash"], rank, weight.shape[0])
         if key in self.heads:
             collector.add("head_cache_hits", 1)
             self.heads.move_to_end(key)
             return self.heads[key]
         collector.add("head_cache_misses", 1)
-        count, width = weight.shape
-        required = count * width * 2
-        if required > self.cfg["head_cache_bytes"]:
-            raise ValueError("One frozen head shard exceeds head_cache_bytes")
         started = time.perf_counter()
         with self.client.stream(
             "GET", target["endpoint"] + "/head", params={"start": rank * count, "count": count}
@@ -148,33 +156,28 @@ class Targets:
         endpoint = target["endpoint"]
         started = time.perf_counter()
         polls = 0
+        delay = 0.005
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled.is_set():
                 raise RuntimeError("MOPD hidden prefetch cancelled")
             with self.client.stream("GET", endpoint + "/result/" + target["request_id"]) as response:
                 polls += 1
                 if response.status_code == 200:
-                    collector.add("hidden_ready_hits", int(polls == 1))
-                    collector.add("hidden_ready_misses", int(polls > 1))
-                    collector.add("hidden_ready_wait_s", time.perf_counter() - started)
                     if response.headers.get("X-OPD-Head") != info["head_hash"]:
                         raise ValueError("Teacher hidden/head version mismatch")
-                    shape = (response_length, self.identity["hidden_size"])
+                    if response.headers.get("X-OPD-Request-Id", target["request_id"]) != target["request_id"]:
+                        raise ValueError("Teacher result request_id mismatch")
+                    shape = (response_length, info["hidden_size"])
+                    counters, measurements = download_metrics(
+                        response.headers, target["teacher_id"], time.perf_counter() - started, polls, len(tokens),
+                        response_length,
+                    )
                     with collector.time("hidden_download"):
                         result = read_tensor_response(response, "hidden", shape, shape[0] * shape[1] * 2 + 65536)
-                    collector.add(
-                        "hidden_download_bytes", int(response.headers.get("content-length", result.numel() * 2))
-                    )
-                    for name in ("queue", "prefill", "d2h_wait", "serialize", "service"):
-                        value = response.headers.get(f"X-OPD-{name.replace('_', '-')}-S")
-                        if value is not None:
-                            collector.observe(f"teacher_{name}_s", float(value))
-                            collector.observe(f"teacher/{target['teacher_id']}/{name}_s", float(value))
-                    peak = response.headers.get("X-OPD-Rank0-Peak-Allocated-Bytes")
-                    if peak is not None:
-                        collector.observe("teacher_rank0_peak_allocated_gib", int(peak) / 1024**3)
-                    collector.add("teacher_input_tokens", len(tokens))
-                    collector.add("teacher_response_tokens", response_length)
+                    for key, value in counters.items():
+                        collector.add(key, value)
+                    for key, value in measurements.items():
+                        collector.observe(key, value)
                     self.client.delete(endpoint + "/result/" + target["request_id"]).raise_for_status()
                     collector.observe("target_wait_latency_s", time.perf_counter() - started)
                     return result
@@ -186,11 +189,16 @@ class Targets:
                     )
                     if retry.status_code != 429:
                         retry.raise_for_status()
+                        if retry.json().get("request_id") != target["request_id"]:
+                            raise ValueError("Teacher submit request_id mismatch")
                     else:
                         collector.add("teacher_capacity_rejections", 1)
+                elif response.status_code == 429:
+                    collector.add("teacher_capacity_rejections", 1)
                 elif response.status_code != 202:
                     response.raise_for_status()
-            time.sleep(0.05)
+            time.sleep(delay)
+            delay = min(0.2, delay * 2)
         raise TimeoutError(f"Timed out waiting for teacher {target['teacher_id']}")
 
 
@@ -199,22 +207,28 @@ def _cat(parts):
 
 
 def _load_targets(runtime, batch, weight, group, rank):
-    """Pack active prediction rows by teacher before a single H2D and TP broadcast."""
+    """Consume teacher-major rows with a single TP broadcast, even for mixed widths."""
     from megatron.core import mpu
 
     collector = get_collector()
     size = dist.get_world_size(group)
-    inputs = batch.get("_opd_cpu_inputs")
-    if inputs is None:
-        inputs = zip(batch["unconcat_tokens"], batch["loss_masks"], strict=True)
     offsets, grouped, heads = 0, {}, {}
+    reserved_bytes = 0
     signatures = []
     error = None
-    lookahead = getattr(runtime, "lookahead", None)
+    loader = getattr(runtime, "prefetch", None)
+    masks = []
     try:
-        prefetched = iter(lookahead.consume(batch["opd_targets"])) if lookahead is not None else None
+        targets = batch.get("opd_targets")
+        if targets is None:
+            raise ValueError("Missing teacher target descriptors")
+        if any(not isinstance(t, dict) or t.get("teacher_id") not in runtime.cfg["teachers"] for t in targets):
+            raise ValueError("Invalid teacher target descriptor")
+        inputs = batch.get("_opd_cpu_inputs")
+        if inputs is None:
+            inputs = zip(batch["unconcat_tokens"], batch["loss_masks"], strict=True)
         for target, (tokens, mask), total, length in zip(
-            batch["opd_targets"], inputs, batch["total_lengths"], batch["response_lengths"], strict=True
+            targets, inputs, batch["total_lengths"], batch["response_lengths"], strict=True
         ):
             if length <= 0 or total <= length or len(mask) != length or len(tokens) != total:
                 raise ValueError(
@@ -237,23 +251,32 @@ def _load_targets(runtime, batch, weight, group, rank):
             rows.append(selected + (offsets + total - length - 1))
             offsets += total
             if name not in heads:
-                heads[name] = runtime.head(target, weight, rank)
+                heads[name] = runtime.head(target, weight, rank, reserved_bytes=reserved_bytes)
+                reserved_bytes += heads[name].nbytes
+                if size > 1:
+                    signatures.append((name, heads[name].shape[1], runtime.teacher_hashes[name, target["version"]]))
             if rank == 0:
-                if prefetched is None:
+                if loader is not None:
+                    masks.append(mask)
+                else:
                     with collector.time("target_wait"):
                         hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
-                else:
-                    hidden = next(prefetched)
-                parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
+                    parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
         indices = [_cat(rows) for rows, _ in grouped.values()]
         counts = [len(index) for index in indices]
         row_groups = _cat(indices).to(weight.device, non_blocking=True).split(counts)
-        if rank == 0:
-            packed = _cat([part for _, parts in grouped.values() for part in parts])
+        widths = {name: head.shape[1] for name, head in heads.items()}
+        sizes = [n * w for n, w in zip(counts, widths.values(), strict=True)]
+        if rank == 0 and loader is not None:
+            packed = loader.consume(batch["opd_targets"], masks, widths)
+        elif rank == 0:
+            packed = _cat([part.reshape(-1) for _, parts in grouped.values() for part in parts])
             with collector.time("hidden_h2d", gpu=weight.is_cuda):
                 packed = packed.to(weight.device, non_blocking=True)
         else:
-            packed = weight.new_empty(sum(counts), weight.shape[1])
+            packed = weight.new_empty(sum(sizes))
+        if packed.numel() != sum(sizes):
+            raise ValueError("Invalid packed teacher hidden size")
     except Exception as exc:
         if size == 1:
             raise
@@ -271,12 +294,11 @@ def _load_targets(runtime, batch, weight, group, rank):
     if size > 1 and packed.numel():
         with collector.time("hidden_tp_broadcast", gpu=weight.is_cuda):
             dist.broadcast(packed, src=mpu.get_tensor_model_parallel_src_rank(), group=group)
-    if lookahead is not None:
-        # The worker never enters CUDA, NCCL or model code. Do not overlap
-        # it with the current batch's accesses to the HTTP client or caches.
-        lookahead.advance()
     collector.add("masked_head_rows_skipped", sum(batch["response_lengths"]) - sum(counts))
-    return list(zip(row_groups, packed.split(counts), heads.values(), strict=True))
+    return [
+        (rows, part.view(len(rows), head.shape[1]), head)
+        for rows, part, head in zip(row_groups, packed.split(sizes), heads.values(), strict=True)
+    ]
 
 
 def _response_slices(batch):
@@ -345,16 +367,6 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
         raise ValueError("Full-vocabulary OPD currently requires a bias-free LM head")
     if any(x is not None for x in (batch.get("multimodal_train_inputs"),)):
         raise ValueError("MOPD is text-only")
-    targets = batch.get("opd_targets")
-    if targets is None:
-        raise ValueError("Missing teacher target descriptors")
-    if any(not isinstance(t, dict) or t.get("teacher_id") not in runtime.cfg["teachers"] for t in targets):
-        raise ValueError("Invalid teacher target descriptor")
-    if (
-        len({t["teacher_id"] for t in targets}) * weight.numel() * weight.element_size()
-        > runtime.cfg["head_cache_bytes"]
-    ):
-        raise ValueError("Microbatch frozen heads exceed head_cache_bytes; increase budget or reduce packing")
     groups = _load_targets(runtime, batch, weight, group, rank)
     collector.add("target_prepare_s", time.perf_counter() - prepare_started)
     collector.observe("head_cache_bytes", sum(t.numel() * t.element_size() for t in runtime.heads.values()))

@@ -476,6 +476,17 @@ class MegatronTrainRayActor(TrainRayActor):
         return {}
 
     def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None) -> None:
+        context = nullcontext()
+        if self.args.loss_type == "full_vocab_opd":
+            from slime.opd.prefetch import prefetch_targets
+
+            context = prefetch_targets(
+                self.args, self.model[0], rollout_data, last=rollout_id + 1 == self.args.num_rollout
+            )
+        with context:
+            self._train_actor(rollout_id, rollout_data, external_data)
+
+    def _train_actor(self, rollout_id, rollout_data, external_data):
         # Create data iterator for log_probs and train.
         data_iterator = get_data_iterator(rollout_data)
         num_microbatches = rollout_data["num_microbatches"]
