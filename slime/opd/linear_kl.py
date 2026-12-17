@@ -121,7 +121,11 @@ def _linear_gradients(hidden, weight, dz, projection, dh, dw):
     if projection is not None:
         # Both projections have been consumed. Reuse the low-precision buffer for dZ.
         dz = projection.copy_(dz)
-    torch.mm(dz, weight, out=dh)
+    if dh.dtype != dz.dtype:
+        # Accumulate vocabulary partials in FP32, then round once at the row owner.
+        torch.mm(dz, weight, out_dtype=dh.dtype, out=dh)
+    else:
+        torch.mm(dz, weight, out=dh)
     if dw is None:
         return
     if dw.dtype == dz.dtype:
@@ -143,6 +147,25 @@ def _dummy_wgrad(weight):
     return get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
 
 
+def _student_shard(weight, dw, start, count):
+    # Each vocabulary column j has exactly one owner per head group. That
+    # owner writes sum_{r in group} dZ_r[:,j]^T H_r using the original DP
+    # row weights. Summing these disjoint contributions over the parameter's
+    # DP bucket recovers sum_{all r} without a factor of g. Megatron's usual
+    # averaging/scaling still applies, including the local input-embedding
+    # contribution for tied weights. Never clear the rest of main_grad.
+    if start >= weight.shape[0]:
+        return weight[:1], None  # Fully padded rank, still participates in reductions.
+    part = slice(start, start + count)
+    return weight[part], None if dw is None else dw[part]
+
+
+def _hidden_partials(hidden, rows):
+    if rows is not None and hidden.is_cuda and hidden.dtype == torch.bfloat16:
+        return torch.empty_like(hidden, dtype=torch.float32)
+    return torch.empty_like(hidden)
+
+
 class _LinearReverseKL(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -160,45 +183,57 @@ class _LinearReverseKL(torch.autograd.Function):
         workspace,
         accumulate_main_grad,
         row_weights,
+        rows,
     ):
         rank = dist.get_rank(group) if group is not None else 0
-        valid = max(0, min(weight.shape[0], vocab_size - rank * weight.shape[0]))
-        n = hidden.shape[0]
+        shard = teacher_weight.shape[0]
+        valid = max(0, min(shard, vocab_size - rank * shard))
         dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
-        loss = torch.empty(n, dtype=dtype, device=hidden.device)
         fused = row_weights is not None
-        if fused:
-            dh = torch.empty_like(hidden)
-            dw = weight.main_grad if weight.requires_grad else None
-        else:
-            saved = torch.empty(4, n, dtype=dtype, device=hidden.device)
+        parameter, expected = weight, row_weights
+        dw = parameter.main_grad if fused and parameter.requires_grad else None
         collector = get_collector()
-        collector.add("head_loss_rows", n)
-        with (
-            collector.time("head_loss_forward", gpu=hidden.is_cuda),
-            workspace.lease(hidden, weight, chunk, backend) as scratch,
-        ):
-            for start in range(0, n, chunk):
-                end = min(start + chunk, n)
-                s, t, projection = _project_pair(
-                    hidden[start:end], weight, teacher_hidden[start:end], teacher_weight, scratch, ts, tt, backend
-                )
-                loss[start:end], stats = _stats(s, t, valid, group, backend, ts, tt, keep_gradient_inputs=fused)
+        collector.add("head_loss_rows", hidden.shape[0])
+        with collector.time("head_loss_forward", gpu=hidden.is_cuda):
+            if rows is not None:
+                weight, dw = _student_shard(parameter, dw, rank * shard, shard)
+                teacher_weight = teacher_weight[:weight.shape[0]]
+                hidden = rows.gather(hidden)
+                teacher_hidden = rows.gather(teacher_hidden)
                 if fused:
-                    dz = _gradient(
-                        s, t, valid, stats, row_weights[start:end], ts, backend, ts=ts, tt=tt, from_stats=True
-                    )
-                    _linear_gradients(hidden[start:end], weight, dz, projection, dh[start:end], dw)
-                else:
-                    saved[:, start:end] = stats
+                    row_weights = rows.gather(row_weights)
+            n = hidden.shape[0]
+            loss = torch.empty(n, dtype=dtype, device=hidden.device)
             if fused:
+                dh = _hidden_partials(hidden, rows)
+            else:
+                saved = torch.empty(4, n, dtype=dtype, device=hidden.device)
+            with workspace.lease(hidden, weight, chunk, backend) as scratch:
+                for start in range(0, n, chunk):
+                    end = min(start + chunk, n)
+                    s, t, projection = _project_pair(
+                        hidden[start:end], weight, teacher_hidden[start:end], teacher_weight, scratch, ts, tt, backend
+                    )
+                    loss[start:end], stats = _stats(s, t, valid, group, backend, ts, tt, keep_gradient_inputs=fused)
+                    if fused:
+                        dz = _gradient(
+                            s, t, valid, stats, row_weights[start:end], ts, backend, ts=ts, tt=tt, from_stats=True
+                        )
+                        _linear_gradients(hidden[start:end], weight, dz, projection, dh[start:end], dw)
+                    else:
+                        saved[:, start:end] = stats
+            if rows is not None:
+                loss = loss[rows.local]
+                if fused:
+                    dh = rows.reduce_scatter(dh, hidden.dtype)
+            elif fused:
                 _reduce(dh, dist.ReduceOp.SUM, group)
         ctx.fused = fused
         if fused:
-            ctx.save_for_backward(dh, weight, row_weights)
+            ctx.save_for_backward(dh, parameter, expected)
             return loss
-        ctx.save_for_backward(hidden, weight, teacher_hidden, teacher_weight, saved)
-        ctx.options = (valid, group, chunk, ts, tt, backend, workspace, accumulate_main_grad)
+        ctx.save_for_backward(hidden, parameter, teacher_hidden, teacher_weight, saved)
+        ctx.options = (valid, group, chunk, ts, tt, backend, workspace, accumulate_main_grad, rows, shard)
         return loss
 
     @staticmethod
@@ -213,16 +248,21 @@ class _LinearReverseKL(torch.autograd.Function):
                         "update. Discard this step and check the loss scaling or set opd.fused_backward=false."
                     )
                 dw = _dummy_wgrad(weight) if weight.requires_grad else None
-            return (dh, dw) + (None,) * 11
+            return (dh, dw) + (None,) * 12
 
-        hidden, weight, th, tw, saved = ctx.saved_tensors
-        valid, group, chunk, ts, tt, backend, workspace, main_grad = ctx.options
-        dh = torch.empty_like(hidden)
-        dw = (weight.main_grad if main_grad else torch.zeros_like(weight)) if weight.requires_grad else None
+        hidden, parameter, th, tw, saved = ctx.saved_tensors
+        valid, group, chunk, ts, tt, backend, workspace, main_grad, rows, shard = ctx.options
+        dh = _hidden_partials(hidden, rows)
+        result = (parameter.main_grad if main_grad else torch.zeros_like(parameter)) if parameter.requires_grad else None
+        weight, dw = parameter, result
+        if rows is not None:
+            weight, dw = _student_shard(parameter, result, rows.parallel.rank * shard, shard)
         with (
             get_collector().time("head_loss_backward", gpu=hidden.is_cuda),
             workspace.lease(hidden, weight, chunk, backend) as scratch,
         ):
+            if rows is not None:
+                upstream = rows.gather(upstream)
             for start in range(0, hidden.shape[0], chunk):
                 end = min(start + chunk, hidden.shape[0])
                 s, t, projection = _project_pair(
@@ -230,10 +270,13 @@ class _LinearReverseKL(torch.autograd.Function):
                 )
                 dz = _gradient(s, t, valid, saved[:, start:end], upstream[start:end], ts, backend, ts=ts, tt=tt)
                 _linear_gradients(hidden[start:end], weight, dz, projection, dh[start:end], dw)
-            _reduce(dh, dist.ReduceOp.SUM, group)
-        if main_grad and weight.requires_grad:
-            dw = _dummy_wgrad(weight)
-        return (dh, dw) + (None,) * 11
+            if rows is not None:
+                dh = rows.reduce_scatter(dh, hidden.dtype)
+            else:
+                _reduce(dh, dist.ReduceOp.SUM, group)
+        if main_grad and parameter.requires_grad:
+            result = _dummy_wgrad(parameter)
+        return (dh, result) + (None,) * 12
 
 
 def fused_linear_reverse_kl(
@@ -251,13 +294,24 @@ def fused_linear_reverse_kl(
     workspace=None,
     accumulate_main_grad=False,
     row_weights=None,
+    head_rows=None,
 ):
     """Passing the exact loss derivative per row enables eager Megatron gradients."""
     if hidden.ndim != 2 or weight.ndim != 2 or hidden.shape[1] != weight.shape[1]:
         raise ValueError("Expected hidden [rows,H] and head [local_vocab,H]")
+    columns = weight.shape[0]
+    if head_rows is not None:
+        hp = head_rows.parallel
+        if tp_group is not None:
+            raise ValueError("Head parallelism requires TP=1")
+        tp_group = hp.group
+        vocab_size = weight.shape[0] if vocab_size is None else vocab_size
+        if not 0 < vocab_size <= weight.shape[0] or hidden.shape[0] != head_rows.counts[hp.rank]:
+            raise ValueError("Invalid head-parallel vocabulary or local row count")
+        columns = hp.shard_size(vocab_size)
     if (
         teacher_hidden.ndim != 2 or teacher_weight.ndim != 2
-        or teacher_hidden.shape[0] != hidden.shape[0] or teacher_weight.shape[0] != weight.shape[0]
+        or teacher_hidden.shape[0] != hidden.shape[0] or teacher_weight.shape[0] != columns
         or teacher_hidden.shape[1] != teacher_weight.shape[1]
     ):
         raise ValueError("Teacher rows and vocabulary must match the student, and teacher hidden/head widths must agree")
@@ -311,4 +365,5 @@ def fused_linear_reverse_kl(
         workspace if workspace is not None else Workspace(),
         accumulate_main_grad,
         row_weights,
+        head_rows,
     )

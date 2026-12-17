@@ -8,6 +8,7 @@ opd:
   teacher_temperature: 1.0
   domain_key: domain
   head_cache_bytes: 8589934592
+  head_parallel_size: 1  # TP=1 only for g>1. Each group of g DP ranks must fit on one node.
   max_context_tokens: 32768
   timeout_seconds: 1800
   prefetch_rollouts: false

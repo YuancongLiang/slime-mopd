@@ -500,6 +500,24 @@ def test_legacy_ep_prefetch_config_migrates_without_changing_sampler(tmp_path):
         load_config(path)
 
 
+def test_head_parallel_config_and_resume(tmp_path):
+    path, raw = config_file(tmp_path)
+    original = load_config(path)
+    assert original["head_parallel_size"] == 1
+    for value in (0, -2, 1.5, True):
+        raw["opd"]["head_parallel_size"] = value
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match="head_parallel_size"):
+            load_config(path)
+    raw["opd"]["head_parallel_size"] = 2
+    path.write_text(yaml.safe_dump(raw))
+    args = Namespace(use_opd=True, opd_objective="full_vocab_reverse_kl", opd_config=str(path), bf16=True)
+    assert configure(args)["sampling_fingerprint"] == original["sampling_fingerprint"]
+    args.tensor_model_parallel_size = 2
+    with pytest.raises(ValueError, match="TP=1"):
+        configure(args)
+
+
 def test_ep_sharing_falls_back_to_lru_if_registry_exceeds_budget(monkeypatch):
     from slime.opd import expert_parallel
 

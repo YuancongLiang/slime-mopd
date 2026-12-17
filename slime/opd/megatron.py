@@ -75,6 +75,7 @@ class Targets:
         self.client = httpx.Client(timeout=self.cfg["timeout_seconds"], trust_env=False)
         self.infos = {}
         self.teacher_widths = {}
+        self.head_parallel = None
         self.teacher_hashes = {
             (name, item["version"]): item["hash"] for name, item in getattr(args, "_opd_teacher_heads", {}).items()
         }
@@ -218,12 +219,26 @@ def _load_targets(runtime, batch, weight, group, rank):
     error = None
     loader = getattr(runtime, "prefetch", None)
     masks = []
+    hp = getattr(runtime, "head_parallel", None)
+    if runtime.cfg.get("head_parallel_size", 1) > 1 and hp is None:
+        raise RuntimeError("MOPD head parallelism was not initialized")
+    if hp is not None:
+        # Local hidden stays in the original prefetch packing order. Fetch
+        # all shards (including remote-only teachers) in a common order.
+        union = hp.teachers(batch.get("opd_targets"))
+        counts_by_name = []
     try:
         targets = batch.get("opd_targets")
         if targets is None:
             raise ValueError("Missing teacher target descriptors")
         if any(not isinstance(t, dict) or t.get("teacher_id") not in runtime.cfg["teachers"] for t in targets):
             raise ValueError("Invalid teacher target descriptor")
+        if hp is not None:
+            shard = weight[:hp.shard_size(runtime.identity["vocab_size"])]
+            for name, target in union.items():
+                heads[name] = runtime.head(target, shard, hp.rank, reserved_bytes=reserved_bytes)
+                reserved_bytes += heads[name].nbytes
+                signatures.append((name, heads[name].shape[1], runtime.teacher_hashes[name, target["version"]]))
         inputs = batch.get("_opd_cpu_inputs")
         if inputs is None:
             inputs = zip(batch["unconcat_tokens"], batch["loss_masks"], strict=True)
@@ -264,12 +279,12 @@ def _load_targets(runtime, batch, weight, group, rank):
                     parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
         indices = [_cat(rows) for rows, _ in grouped.values()]
         counts = [len(index) for index in indices]
-        row_groups = _cat(indices).to(weight.device, non_blocking=True).split(counts)
+        row_groups = _cat(indices).to(weight.device, non_blocking=True).split(counts) if indices else []
         widths = {name: head.shape[1] for name, head in heads.items()}
-        sizes = [n * w for n, w in zip(counts, widths.values(), strict=True)]
+        sizes = [n * widths[name] for n, name in zip(counts, grouped, strict=True)]
         if rank == 0 and loader is not None:
             packed = loader.consume(batch["opd_targets"], masks, widths)
-        elif rank == 0:
+        elif rank == 0 and grouped:
             packed = _cat([part.reshape(-1) for _, parts in grouped.values() for part in parts])
             with collector.time("hidden_h2d", gpu=weight.is_cuda):
                 packed = packed.to(weight.device, non_blocking=True)
@@ -277,10 +292,25 @@ def _load_targets(runtime, batch, weight, group, rank):
             packed = weight.new_empty(sum(sizes))
         if packed.numel() != sum(sizes):
             raise ValueError("Invalid packed teacher hidden size")
+        if hp is not None:
+            local = dict(zip(grouped, zip(row_groups, packed.split(sizes), strict=True), strict=True))
+            aligned = []
+            for name, head in heads.items():
+                if name in local:
+                    rows, values = local[name]
+                else:
+                    rows = torch.empty(0, dtype=torch.long, device=weight.device)
+                    values = packed[:0]
+                counts_by_name.append(len(rows))
+                aligned.append((rows, values.view(len(rows), head.shape[1]), head))
     except Exception as exc:
-        if size == 1:
+        if hp is None and size == 1:
             raise
         error = repr(exc)
+    if hp is not None:
+        partitions = hp.align(error, signatures, counts_by_name)
+        collector.add("masked_head_rows_skipped", sum(batch["response_lengths"]) - sum(counts))
+        return [(*item, partition) for item, partition in zip(aligned, partitions, strict=True)]
     if size > 1:
         # Every rank must agree on both teacher order and selected rows before
         # entering collectives. Propagate download failures to all peers once.
@@ -368,6 +398,9 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
     if any(x is not None for x in (batch.get("multimodal_train_inputs"),)):
         raise ValueError("MOPD is text-only")
     groups = _load_targets(runtime, batch, weight, group, rank)
+    hp = getattr(runtime, "head_parallel", None)
+    if hp is None:
+        groups = [(*item, None) for item in groups]
     collector.add("target_prepare_s", time.perf_counter() - prepare_started)
     collector.observe("head_cache_bytes", sum(t.numel() * t.element_size() for t in runtime.heads.values()))
 
@@ -381,14 +414,16 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
         # when the entire microbatch was masked out.
         # Autograd visits the index_copy chain in reverse. Preserve that
         # FP32 main_grad accumulation order when moving dW into forward.
-        for rows, teacher_hidden, teacher_head in (reversed(groups) if weights is not None else groups):
+        ordered = reversed(groups) if weights is not None and hp is None else groups
+        for rows, teacher_hidden, teacher_head, partition in ordered:
             values = fused_linear_reverse_kl(
                 hidden.index_select(0, rows),
                 weight if weight is not None else layer.weight,
                 teacher_hidden,
                 teacher_head,
                 vocab_size=runtime.identity["vocab_size"],
-                tp_group=group,
+                tp_group=group if hp is None else None,
+                head_rows=partition,
                 chunk_tokens=runtime.cfg["chunk_tokens"],
                 student_temperature=runtime.cfg["student_temperature"],
                 teacher_temperature=runtime.cfg["teacher_temperature"],

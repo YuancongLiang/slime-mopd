@@ -43,6 +43,7 @@ def load_config(path):
         "coefficient": 1.0,
         "domain_key": "domain",
         "head_cache_bytes": 8 * 1024**3,
+        "head_parallel_size": 1,
         "timeout_seconds": 1800,
         "max_context_tokens": 32768,
         "prefetch_rollouts": False,
@@ -63,7 +64,10 @@ def load_config(path):
     cfg = defaults | cfg
     if cfg["backend"] not in {"torch", "tilelang"}:
         raise ValueError("OPD backend must be torch or tilelang")
-    for key in ("chunk_tokens", "head_cache_bytes", "max_context_tokens", "hidden_prefetch_bytes", "hidden_prefetch_per_endpoint"):
+    for key in (
+        "chunk_tokens", "head_cache_bytes", "head_parallel_size", "max_context_tokens",
+        "hidden_prefetch_bytes", "hidden_prefetch_per_endpoint",
+    ):
         _positive(cfg[key], key, integer=True)
     _positive(cfg["max_policy_lag_optimizer_steps"], "max_policy_lag_optimizer_steps", integer=True, zero=True)
     for key in ("fused_backward", "ep_share_heads", "hidden_prefetch", "ep_align_microbatches"):
@@ -162,6 +166,8 @@ def configure(args):
     if not getattr(args, "opd_config", None):
         raise ValueError("Full-vocabulary OPD requires --opd-config")
     cfg = load_config(args.opd_config)
+    if cfg["head_parallel_size"] > 1 and getattr(args, "tensor_model_parallel_size", 1) != 1:
+        raise ValueError("MOPD head_parallel_size > 1 requires TP=1")
     if getattr(args, "opd_type", None) is not None or getattr(args, "opd_teacher_load", None) is not None:
         raise ValueError("Full-vocabulary OPD uses the teacher registry, not --opd-type/--opd-teacher-load")
     if getattr(args, "loss_type", "policy_loss") not in {"policy_loss", "full_vocab_opd"}:

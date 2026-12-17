@@ -171,6 +171,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 args._opd_version_steps = state["version_steps"]
                 args._opd_teacher_heads = state["teacher_heads"]
                 self.weight_updater.weight_version = max(self.weight_updater.weight_version, state["latest_version"])
+            if args.opd_resolved["head_parallel_size"] > 1:
+                from slime.opd.head_parallel import initialize_head_parallel
+
+                initialize_head_parallel(args, self.model[0])
 
         # empty cache after initialization
         clear_memory()
@@ -600,7 +604,9 @@ class MegatronTrainRayActor(TrainRayActor):
             if capture_log_probs:
                 enable_log_prob_capture()
             target_context = nullcontext()
-            if self.args.loss_type == "full_vocab_opd" and self.args.expert_model_parallel_size > 1:
+            if self.args.loss_type == "full_vocab_opd" and (
+                self.args.expert_model_parallel_size > 1 or self.args.opd_resolved["head_parallel_size"] > 1
+            ):
                 from slime.opd.expert_parallel import ep_targets
 
                 target_context = ep_targets(self.args, self.model[0], rollout_data)

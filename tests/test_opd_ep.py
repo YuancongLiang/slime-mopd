@@ -17,7 +17,7 @@ from slime.opd.protocol import request_id
 NUM_GPUS = 2
 
 
-def _ep_worker(rank, rendezvous, world, replay, ep=None):
+def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
     torch.cuda.set_device(rank)
     if torch.cuda.get_device_capability()[0] == 8:
         os.environ.setdefault("NVTE_FLASH_ATTN_V4", "0")
@@ -38,7 +38,7 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
         "nccl", init_method=rendezvous, rank=rank, world_size=world, timeout=timedelta(seconds=120)
     )
     init_gloo_group()
-    tp = world // 2
+    tp = 1 if hp > 1 else world // 2
     mesh = dict(tensor_model_parallel_size=tp, expert_model_parallel_size=ep or world, expert_tensor_parallel_size=1)
     mpu.initialize_model_parallel(**mesh)
     dp_rank = mpu.get_data_parallel_rank()
@@ -77,7 +77,7 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
                 spec,
                 vocab_size=128,
                 max_sequence_length=64,
-                share_embeddings_and_output_weights=False,
+                share_embeddings_and_output_weights=tied,
                 parallel_output=False,
                 position_embedding_type="rope",
             )
@@ -88,7 +88,7 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
         student = make_model(recompute_granularity="selective", recompute_modules=["moe_act"])
         reference = make_model()
         reference.module.load_state_dict(student.module.state_dict())
-        teacher_width = 96 if tp > 1 else 64
+        teacher_width = 96 if tp > 1 or hp > 1 else 64
         teacher = torch.randn(128, teacher_width, generator=torch.Generator().manual_seed(900), dtype=torch.bfloat16) * 0.05
         identity = {"model_hash": "a", "tokenizer_hash": "b", "hidden_size": 64, "vocab_size": 128}
         info = identity | dict(
@@ -100,13 +100,14 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
             opd_resolved=dict(
                 teachers={"a": dict(version="v1", model_hash="c" * 64, endpoints=["http://teacher"])},
                 ep_share_heads=True,
+                head_parallel_size=hp,
                 hidden_prefetch=True,
                 hidden_prefetch_bytes=512,
                 hidden_prefetch_per_endpoint=2,
                 timeout_seconds=10,
                 backend="tilelang",
                 chunk_tokens=4,
-                head_cache_bytes=2**20,
+                head_cache_bytes=teacher.nbytes // hp if hp > 1 else 2**20,
                 student_temperature=1.0,
                 teacher_temperature=1.0,
                 coefficient=1.0,
@@ -126,6 +127,8 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
         for i, total in enumerate(lengths):
             tokens = torch.arange(total) + dp_rank + i
             mask = torch.tensor([1, 0, 1], dtype=torch.int)
+            if hp > 1 and dp_rank % hp == 0 and i == 0:
+                mask.zero_()
             key = request_id("a", "v1", tokens.tolist(), 3)
             table[key] = torch.randn(
                 3, teacher_width, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(500 + dp_rank + i)
@@ -147,7 +150,8 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
             seen.append(req.path)
             if req.path == "/head":
                 start, count = (int(req.query[k]) for k in ("start", "count"))
-                assert start == tp_rank * count
+                assert start == (dp_rank % hp if hp > 1 else tp_rank) * count
+                assert count == 128 // (tp * hp)
                 payload = {"head": teacher[start : start + count]}
             else:
                 payload = {"hidden": table[req.path.split("/")[-1]]}
@@ -164,6 +168,10 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
             runtime = Targets(args)
         reference.module._opd_targets = runtime
         student.module._opd_targets = runtime
+        if hp > 1:
+            from slime.opd.head_parallel import initialize_head_parallel
+
+            initialize_head_parallel(args, student)
         iterator = DataIterator(data, data["micro_batch_indices"])
         get_collector().start(Namespace(use_opd=True), 0)
         replay_context = nullcontext()
@@ -273,17 +281,26 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None):
         if replay:
             # The explicit routes cover all four experts over both batches.
             assert active_ranks.all()
-        assert seen.count("/head") == int(dp_rank == 0)
+        assert seen.count("/head") == int(dp_rank < hp)
         assert len([x for x in seen if x.startswith("/result/")]) == (4 if tp_rank == 0 else 0)
         assert not hasattr(runtime, "prefetch") and not hasattr(runtime, "transport")
         record = get_collector().snapshot()
-        assert record["counters"].get("head_dp_received_bytes", 0) == dp_rank * teacher.nbytes // tp
+        assert record["counters"].get("head_dp_received_bytes", 0) == int(dp_rank >= hp) * teacher.nbytes // (tp * hp)
+        if hp > 1:
+            assert record["counters"]["head_all_gather_bytes"] > 0
+            assert record["counters"]["head_reduce_scatter_bytes"] > 0
+            assert max(record["observations"]["head_cache_bytes"]) == teacher.nbytes // hp
+            assert record["observations"]["head_group_max_rows"] == [2] * 4
+            assert record["observations"]["head_local_rows"][0] == (2 if dp_rank % hp else 0)
         assert record["counters"].get("hidden_prefetched_samples", 0) == (2 if tp_rank == 0 else 0)
         assert record["ep_load"]["input"] == lengths
         assert len(record["ep_load"]["routed"]) == 2
         assert min(record["ep_load"]["routed"]) > 0
         # A stale target or a mismatched checkpoint on only one peer must
         # fail collectively, before launching any shard broadcasts.
+        if hp == world:
+            runtime.client.close()
+            return
         runtime.shared_heads.clear()
         if rank == world - 1:
             data["opd_targets"][0]["version"] = "stale"
@@ -316,3 +333,12 @@ def test_full_vocab_moe_ep_matches_materialized_logits(tmp_path, world, replay):
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Four CUDA GPUs required")
 def test_hidden_prefetch_tp2_ep2_r3(tmp_path):
     mp.spawn(_ep_worker, args=("file://" + str(tmp_path / "ep"), 4, True, 2), nprocs=4, join=True)
+
+
+@pytest.mark.parametrize("world,tied", [(2, True), (4, False)])
+def test_head_parallel_ep2_r3(tmp_path, world, tied):
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"Requires {world} CUDA GPUs")
+    mp.spawn(
+        _ep_worker, args=("file://" + str(tmp_path / "hp"), world, True, 2, 2, tied), nprocs=world, join=True
+    )

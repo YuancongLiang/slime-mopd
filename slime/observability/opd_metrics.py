@@ -115,6 +115,12 @@ def aggregate(records):
             if record["leader"] or key.startswith("head_"):
                 observations[key].extend(values)
     result = _ep_balance(records)
+    # Preserve the slowest rank's actual forward + backward, including head
+    # collectives. Adding independent maxima could combine two different ranks.
+    times = [r["counters"]["head_loss_s"] for r in records if "head_loss_s" in r["counters"]]
+    if times:
+        result["head_loss_rank_mean_s"] = sum(times) / len(times)
+        result["head_loss_rank_max_s"] = max(times)
     for key, values in counters.items():
         result[key] = (
             max(values) if key.endswith(("_s", "_gib")) or key in {"updates", "skipped_updates"} else sum(values)
@@ -278,6 +284,7 @@ class PipelineMetrics:
                 "opd/gpu": learner.get("gpu"),
                 "opd/replay": bool(self.args.load_debug_rollout_data),
                 "opd/hidden_prefetch": config.get("hidden_prefetch") if objective == "full_vocab_reverse_kl" else None,
+                "opd/head_parallel_size": config.get("head_parallel_size", 1) if objective == "full_vocab_reverse_kl" else None,
                 "opd/ep_options": {
                     k: config[k]
                     for k in ("ep_align_microbatches", "ep_share_heads")

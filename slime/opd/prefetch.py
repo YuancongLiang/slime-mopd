@@ -341,13 +341,20 @@ def prefetch_targets(args, model, data, *, last=False):
         module._opd_targets = Targets(args)
     runtime = module._opd_targets
     leader = mpu.get_tensor_model_parallel_rank() == 0
-    if not runtime.cfg.get("hidden_prefetch", True):
+    enabled = runtime.cfg.get("hidden_prefetch", True)
+    parallel = runtime.cfg.get("head_parallel_size", 1) > 1
+    if not enabled and not parallel:
         yield
         return
     loader = None
     try:
         error = None
-        if leader:
+        if parallel:
+            try:
+                runtime.head_parallel.check_schedule(data)
+            except Exception as exc:
+                error = repr(exc)
+        if leader and enabled and not error:
             if data.get("_opd_cpu_inputs") is None:
                 get_collector().add("hidden_prefetch_fallbacks", 1)
             else:

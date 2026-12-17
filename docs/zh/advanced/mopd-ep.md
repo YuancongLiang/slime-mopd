@@ -4,7 +4,7 @@
 
 ## 选择并行度
 
-训练和教师都使用 BF16，PP 和 CP 固定为 1。Megatron 在同一组 GPU 上分别组织注意力和专家。总卡数必须同时是 TP 和 `EP × ETP` 的整数倍。每层的路由专家数也需要能被 EP 整除。TP 和 EP 都大于 1 时，脚本自动开启 sequence parallel。词表继续按 TP 切分。
+训练和教师都使用 BF16，PP 和 CP 固定为 1。Megatron 在同一组 GPU 上分别组织注意力和专家。总卡数必须同时是 TP 和 `EP × ETP` 的整数倍。每层的路由专家数也需要能被 EP 整除。TP 和 EP 都大于 1 时，脚本自动开启 sequence parallel。下表使用默认的 `head_parallel_size: 1`，词表按 TP 切分。
 
 | 配置 | 注意力 DP | 每卡路由专家数，按每层 256 个计算 | 每张卡缓存单个冻结输出层的大小 |
 | --- | ---: | ---: | ---: |
@@ -14,7 +14,63 @@
 
 大小按词表 248320、隐藏维度 2048 和 BF16 计算。TP=2 时缓存 7 个输出层合计约 3.32 GiB/卡。提高 TP 能减少每卡词表存储，也会增加 TP 归约。多节点上先让每个 EP 组落在同一高速互联域，检查实际 rank 放置。
 
-### 训练与回放
+## 在 DP 组内切分词表
+
+当学生 TP=1、EP=8 且一个节点有 8 张 learner 卡时，可在已有 YAML 中调整以下字段。同步 R3 继续使用 `--use-rollout-routing-replay`。
+
+```yaml
+opd:
+  head_parallel_size: 8
+  ep_share_heads: true
+  fused_backward: true
+  chunk_tokens: 512
+```
+
+`head_parallel_size` 默认 1。设置为 \(g>1\) 时，要求学生 TP=1，\(g\) 整除注意力 DP 大小，且每个节点都能组成完整的 head 组。启动时按 Linux 内核 boot ID 识别同节点进程，并检查每个组都包含在学生输出权重实际使用的 Megatron DDP 归约组中。组内各 rank 的微批次数和各 optimizer step 的边界必须一致。调整 \(g\) 不改变学生权重格式、教师身份或采样指纹。
+
+每个 rank 下载 \(C=\lceil V/g\rceil\) 行教师 head，起点为组内编号乘以 \(C\)，无效尾列不进入 KL。按教师 ID 排序处理整个组的教师并集。某张卡没有对应样本时，仍以零行参与。对同一词表分片的多个副本，`ep_share_heads` 可跨组共享下载。按 BF16 和 \(V=248320, H_T=8192\) 计算，每个教师每卡缓存从 3880 MiB 降至 485 MiB。学生输出层和 `main_grad` 沿用原有 DP 布局，支持输入输出权重绑定。
+
+对每位教师，先交换各卡监督行数，再将学生 hidden、教师 hidden 和前向求梯度所需的行权重补齐到组内最大行数并 all-gather。去除行填充后，每张卡计算全组相同数量的行和自己的词表分片，按块归约最大值和矩。各卡只返回本地 KL，学生 hidden 的梯度经 FP32 reduce-scatter 回到原卡，随后转换为 BF16。开启前向求梯度时，反向仍在本地检查实际 upstream，使用 Megatron 原参数的 hook。关闭时反向再收集实际 upstream 并重算投影。
+
+设 \(J_p\) 是一个 head 组 \(G\) 内第 \(p\) 张卡的词表区间，\(H_r\) 为第 \(r\) 张卡的学生监督行，\(D_r\) 为已乘原损失行权重的学生 logits 梯度。该卡只执行
+
+\[
+\Delta W[J_p] = \sum_{r\in G}D_r[:,J_p]^\mathsf{T} H_r .
+\]
+
+对任一词表列，每个组恰有一张卡写入该组全部样本的贡献。Megatron 的参数 DP 归约将各组贡献相加，得到全 DP 的梯度，保留原有平均或缩放系数，无需额外乘除 \(g\)。绑定权重时输入 embedding 的梯度仍按本地样本累加。
+
+### 显存与指标
+
+- 词表工作区随 `chunk_tokens × C` 变化。按 \(g\) 倍增大块长可以在近似相同的词表工作区预算下减少归约次数。全组 hidden、补齐缓冲和梯度归约缓冲另占显存，监督行不均衡时应检查实际峰值。
+- `perf/opd_head_rank_<全局编号>_rows_mean` 统计该卡每微批的原始监督行数。`perf/opd_head_group_max_rows_mean` 和 `perf/opd_head_group_rows_mean` 分别统计组内最大值和总和。教师各自补齐，混合教师时通信行数可高于微批总行数。
+- `perf/opd_head_all_gather_s` 和 `perf/opd_head_reduce_scatter_s` 包含补齐和拆包。对应的 `_bytes` 为所有卡发送给同伴的逻辑字节总和，计入行填充并排除本地复制。`perf/opd_kl_tp_reduce_s` 记录行统计量归约。
+- `perf/opd_head_loss_rank_mean_s` 为各卡前后向合计的均值，`perf/opd_head_loss_s` 和 `perf/opd_head_loss_rank_max_s` 取合计耗时最慢的卡。各阶段独立最大值可能落在不同卡上。比较时还需查看 `perf/opd_learner_compute_s` 和 `perf/opd_peak_allocated_gib`。
+
+### 8 卡 R3 对照
+
+8 张与 vLLM 共享的 A100-SXM4-80GB，TP=1、EP=8，每个 Ray actor 只看见自己分配的 GPU。用 `run-opd-replay.sh full --use-rollout-routing-replay` 回放同一组 20 批固定轨迹，去掉前两批后取均值。学生为单层 Qwen3 MoE，8 个专家、top-2，宽度 128，词表 16384。宽度 1024 的冻结教师由本机 HTTP 服务返回提前计算的 hidden。三组 NCCL 通道上限均为 8，缓冲区 4 MiB。
+
+每批 64 条轨迹、18432 个监督 token，每卡两个微批。每微批各卡原有监督行数的均值为 1152，组内最大值的均值为 1888。分片后每卡均计算全组平均 9216 行、每行 2048 个词表列。各批次的 `workload_hash` 和有效 token 数匹配，逐批 KL 均值与基线的最大绝对差为 \(1.18\times10^{-7}\)。
+
+| 指标 | g=1，块长 512 | g=8，块长 512 | g=8，块长 4096 |
+| --- | ---: | ---: | ---: |
+| 每卡冻结 head | 32 MiB | 4 MiB | 4 MiB |
+| 每卡词表工作区 | 32 MiB | 4 MiB | 32 MiB |
+| 稳态单卡峰值 allocated | 0.15086 GiB | 0.15329 GiB | 0.18230 GiB |
+| head 前向最大耗时 | 6.85 ms | 723.95 ms | 156.91 ms |
+| head 反向最大耗时 | 3.10 ms | 0.77 ms | 0.62 ms |
+| head 合计卡间均值 | 4.29 ms | 720.89 ms | 153.64 ms |
+| head 合计最慢卡 | 8.54 ms | 724.35 ms | 157.36 ms |
+| learner compute | 656.12 ms | 1334.30 ms | 804.32 ms |
+
+在这组小模型回放中，分片节约的缓存被额外的 hidden 和通信缓冲抵消。块长 512 时，行统计量归约、all-gather 和 reduce-scatter 分别占用 656.58、57.82 和 11.53 ms。增大到 4096 后行统计量归约降至 91.55 ms，总计算时间仍比基线增加 22.59%。不同 NCCL 设置对数值影响很大，单通道、256 KiB 缓冲的独立对照中，块长 512 的 learner compute 从 932.30 增至 2074.54 ms。
+
+另做 8 卡独立 head 对照，学生宽度 2048、教师宽度 8192。每卡可用显存仅约 4 GiB，词表缩至 49152，各卡监督行数依次为 64 到 512，步长 64。块长 512，预热 3 次后测 10 次。g 从 1 调到 8 时，教师缓存从 768 降至 96 MiB，词表工作区从 96 降至 12 MiB，峰值 allocated 从 1.616 降至 0.990 GiB，最慢卡前后向耗时从 5.97 增至 43.21 ms。独立测量排除了外层统一执行的学生 DP 梯度归约。
+
+需要释放教师缓存时可试用分片，并根据显存余量增加块长。吞吐优先时先保留默认值，在实际集群上用相同轨迹比较。共享卡的小模型结果无法预测独占卡上 248320 词表的端到端速度。
+
+## 训练与回放
 
 本机 Qwen3.6-35B-A3B 与下面的 Qwen3.5 MoE 预设通过了配置校验。8 张 80 GiB 卡上全参数 Adam 的显存预算很紧，示例将优化器状态卸载到 CPU，需预留足够的主机内存和传输带宽。这里未验证 35B 的显存峰值和端到端吞吐。先限制实际样本长度，`PACKED_TOKENS` 是拼批预算，超长的单条轨迹仍可能独占一个更大的微批次。
 
@@ -66,7 +122,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 TEACHER_TP=1 TEACHER_EP=4 TEACHER_ETP=1 \
 
 ## 训练端调优
 
-[示例 YAML](../../../examples/on_policy_distillation/full-vocab.yaml) 中的 `opd.hidden_prefetch` 默认开启，稠密模型和 MoE 都能按整批预取。并发、内存预算和不同教师宽度的设置见[全词表 MOPD](full-vocab-mopd.md)。以下两个选项仅在全词表 MOPD 且 EP 大于 1 时生效。
+[示例 YAML](../../../examples/on_policy_distillation/full-vocab.yaml) 中的 `opd.hidden_prefetch` 默认开启，稠密模型和 MoE 都能按整批预取。并发、内存预算和不同教师宽度的设置见[全词表 MOPD](full-vocab-mopd.md)。开启 head 并行时，稠密模型也能在相同分片的副本之间使用 `ep_share_heads`。
 
 | 选项 | 默认 | 适用情况 |
 | --- | --- | --- |

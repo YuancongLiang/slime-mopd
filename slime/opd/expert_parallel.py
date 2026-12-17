@@ -144,16 +144,23 @@ def ep_targets(args, model, data):
     if not hasattr(module, "_opd_targets"):
         module._opd_targets = Targets(args)
     runtime = module._opd_targets
-    tp_rank = mpu.get_tensor_model_parallel_rank()
-    if runtime.cfg["ep_share_heads"] and mpu.get_data_parallel_world_size() > 1:
+    hp = getattr(runtime, "head_parallel", None)
+    replica_group = hp.replicas if hp is not None else mpu.get_data_parallel_group()
+    if runtime.cfg["ep_share_heads"] and replica_group is not None and dist.get_world_size(replica_group) > 1:
+        weight = head_weight(module)
+        if hp is not None:
+            # Only use the view for its shard shape, dtype and device. The
+            # student parameter stays whole for Megatron DDP and tying.
+            weight = weight[:hp.shard_size(runtime.identity["vocab_size"])]
         share_frozen_heads(
             runtime,
             data.get("opd_targets"),
-            head_weight(module),
-            tp_rank,
-            mpu.get_data_parallel_group(),
+            weight,
+            hp.rank if hp is not None else mpu.get_tensor_model_parallel_rank(),
+            replica_group,
             get_gloo_group(),
         )
     with ExitStack() as stack:
-        _track_load(module, data, stack)
+        if mpu.get_expert_model_parallel_world_size() > 1:
+            _track_load(module, data, stack)
         yield
