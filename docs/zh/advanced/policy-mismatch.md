@@ -131,6 +131,32 @@ $$
 
 向导添加 `--use-rollout-routing-replay`。slime 管理的 SGLang 自动返回路由；external 引擎需自行启用 `--enable-return-routed-experts`。存储随 token 数 × MoE 层数 × 选中专家数增长。R3 可独立组合 TIS/SC，对 dense 模型没有意义。实现见 [`sglang_engine.py`](https://github.com/THUDM/slime/blob/main/slime/backends/sglang_utils/sglang_engine.py) 和 [`megatron_utils`](https://github.com/THUDM/slime/tree/main/slime/backends/megatron_utils) 的 replay 逻辑。
 
+### 路由一致率
+
+在 GSPO、GRPO 或全词表 MOPD 的 MoE 训练命令中加上以下参数。需要使用支持重放的非融合 top-k router。
+
+```bash
+--use-rollout-routing-replay --routing-agreement-interval 10
+```
+
+间隔默认是 0，表示关闭。设为 10 时采样 rollout 0、10、20 等，设为 1 时每批采样。每个采样批次只统计 actor 训练前向。旧策略打分、参考模型、教师和反向重计算都不计入。统计量保留在 GPU，完成本批全部优化器更新后统一归约一次，记录在本批最后一个 `train/step`。
+
+对同一层的当前输入，令 A 为沿用原分组与 bias 规则得到的自然专家集合，B 为实际重放集合，k 为专家数。三项指标先逐行计算，再按层对真实路由行取平均。
+
+| W&B 字段，前缀为 `train/routing_agreement/` | 每行定义 |
+| --- | --- |
+| `overlap` | A 和 B 的交集大小除以 k |
+| `exact_match` | A 与 B 集合相同时为 1，忽略顺序 |
+| `gate_mass_ratio` | B 的门控概率之和除以 A 的门控概率之和，使用 top-k 内重新归一化前的值，去除只参与选路的 bias |
+
+主值为有数据的 MoE 层的等权平均。后缀 `_worst` 是最小层均值，`_worst_layer` 给出从 1 开始的全局层号。`layer_tokens` 是各层有效行数之和。分组限制或选路 bias 可能使质量比大于 1。每层比较使用前面各层已重放后的输入，无法直接推断关掉 R3 后的整网输出。
+
+同一前缀下还有 `age_0/`、`age_1/`、`age_2/`、`age_3plus/`、`age_unknown/`、`prompt/` 和 `response/`。滞后按 learner 当前已发布权重版本减去样本 `weight_versions` 中的最早版本计算。缺失、格式错误或包含未来版本的样本归入 unknown。自定义样本转换函数需要保留每条样本的版本列表。一个 rollout 内多次优化器更新共用同一发布版本。要测同步数值基线，建议每次发布后只做一次更新并使用该版本新生成的轨迹。
+
+按 router 输入位置区分 prompt 与 response。最后一个 prompt token 仍属 prompt。保留有真实路由的上下文，包括 loss mask 为零的行。排除样本末尾未采集的 token、CP 和组批补齐行、缺失路由的占位行。SP 各 rank 只统计自己的分片。
+
+每层明细及滞后与输入位置的交叉分桶写入 `routing_agreement.jsonl`。默认依次选用 `--opd-metrics-dir`、`--save`、当前目录，可用 `--routing-agreement-jsonl PATH` 指定完整路径。每个采样批次写一行，例如 `groups["age_1/response"]["layers"]["3"]` 可查看滞后一个版本时第 3 层的 response 结果。空桶省略。
+
 ## SC
 
 原论文：[Score Centering Stabilizes Off-policy Reinforcement Learning](https://arxiv.org/abs/2609.20807)。以下按照 slime 的 [`score_centering_correction`](https://github.com/THUDM/slime/blob/main/slime/utils/score_centering.py) 和 loss 实现展开推导。

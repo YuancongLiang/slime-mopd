@@ -153,10 +153,22 @@ bash examples/on_policy_distillation/run-opd-replay.sh full --use-rollout-routin
 
 使用无容量丢弃的 top-k 路由，关闭 `--moe-router-fusion`，不使用 sinkhorn 或 quantile balancing。整层重计算在反向再次重放路由，`MOPD_RECOMPUTE=selective` 的 `moe_act` 和 `none` 只在前向重放。每次优化器更新前校验各层的路由消费次数。重放缓存只在当前批次内有效。
 
+使用 `--routing-agreement-interval 10` 可每 10 个 rollout 诊断一次学生路由。指标、滞后分桶与逐层日志见[路由一致率](policy-mismatch.md#路由一致率)。
+
+在共享的 8 张 A100 上，用 `run-opd-replay.sh full` 对照关闭与每批开启诊断。单层 Qwen3 MoE 学生宽度 128，8 个专家，top-2，TP=1、EP=8，教师宽度 1024。每批 64 个长度为 640 的样本，计入 40,896 个真实路由行。20 批的 `workload_hash`、KL 和梯度范数逐批相同。去掉前两批后，耗时均值如下。
+
+| 每批耗时 | 关闭 | 每批开启 | 变化 |
+| --- | ---: | ---: | ---: |
+| `perf/actor_train_time` | 707.38 ms | 717.71 ms | +1.46% |
+| `perf/opd_learner_s` | 746.41 ms | 754.64 ms | +1.10% |
+| `perf/opd_learner_compute_s` | 691.73 ms | 684.30 ms | −1.07% |
+
+配对后的 actor 训练耗时差标准差为 65.85 ms，波动大于均值差。独立测量 4096 行、128 个专家、top-8 的 FP32 softmax router，诊断的单层额外耗时中位数约 0.39 ms。该测量使用 GPU 上已有的重放编号，不含打包和批末日志。生产模型的增量需按实际层数和序列长度复测。
+
 ## 验证与测量
 
 ```bash
-python -m pytest tests/test_opd_routing.py tests/test_opd_ep.py
+python -m pytest tests/test_routing_agreement.py tests/test_opd_routing.py tests/test_opd_ep.py
 python -m pytest tests/test_full_vocab_opd.py tests/test_opd_runtime.py tests/test_opd_tp.py \
   tests/test_opd_megatron_integration.py tests/test_opd_training_step.py tests/test_opd_teacher_server.py
 python -m slime.opd.benchmark --compare-backward --rows 1024 --chunk-tokens 512 --rounds 7

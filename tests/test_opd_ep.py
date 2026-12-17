@@ -175,9 +175,11 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
         iterator = DataIterator(data, data["micro_batch_indices"])
         get_collector().start(Namespace(use_opd=True), 0)
         replay_context = nullcontext()
+        agreement_context = nullcontext()
         if replay:
             from slime.backends.megatron_utils.actor import MegatronTrainRayActor
             from slime.opd.routing import student_replay
+            from slime.utils.routing_agreement import RoutingAgreement
             from slime.utils.routing_replay import register_routing_replay
 
             os.environ["ENABLE_ROUTING_REPLAY"] = "1"
@@ -199,9 +201,16 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
             actor = Namespace(args=args, model=[student])
             actor.fill_routing_replay = MegatronTrainRayActor.fill_routing_replay.__get__(actor)
             replay_context = student_replay(actor, [iterator], [2], data)
+            data["weight_versions"] = [["5"], ["4", "5"]]
+            agreement_context = RoutingAgreement(args, 5, "cuda").activate()
 
         active_ranks = torch.zeros(world, dtype=torch.bool, device="cuda")
-        with prefetch_targets(args, student, data, last=True), replay_context, ep_targets(args, student, data):
+        with (
+            prefetch_targets(args, student, data, last=True),
+            replay_context,
+            ep_targets(args, student, data),
+            agreement_context as agreement,
+        ):
             for i in range(2):
                 batch = get_batch(iterator, list(data), pad_multiplier=4)
                 kwargs = dict(
@@ -217,6 +226,7 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
                 mask = batch["loss_masks"][0]
                 if replay:
                     os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
+                    agreement.prepare(batch)
                 with distillation_head(args, student, batch):
                     actual = student(**kwargs)
                 if replay:
@@ -279,6 +289,13 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
                 for p1, p2 in zip(student.parameters(), reference.parameters(), strict=True):
                     torch.testing.assert_close(p1.main_grad, p2.main_grad, atol=0, rtol=0)
         if replay:
+            # Only the instrumented student used the replay hook. Loss and
+            # every main_grad above must match the uninstrumented model exactly.
+            agreement.reduce()
+            extra_dp = world // tp - 1
+            assert agreement.totals[0, 1:5, 0].tolist() == [
+                4 + 8 * extra_dp, 2 + 2 * extra_dp, 10 + 2 * extra_dp, 2 + 2 * extra_dp,
+            ]
             # The explicit routes cover all four experts over both batches.
             assert active_ranks.all()
         assert seen.count("/head") == int(dp_rank < hp)

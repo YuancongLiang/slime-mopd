@@ -83,8 +83,10 @@ def _compute_topk_for_current_router(
 class RoutingReplay:
     all_routing_replays = []
     lazy_resources = []
+    agreement = None
 
-    def __init__(self):
+    def __init__(self, router=None):
+        self.router = router
         self.forward_index = 0
         self.backward_index = 0
         self.top_indices_list = []
@@ -197,6 +199,13 @@ def get_routing_replay_compute_topk(old_compute_topk):
                     top_indices.shape[0] == scores.shape[0] and top_indices.shape[1] == topk
                 ), f"[{torch.distributed.get_rank()}] top_indices shape {top_indices.shape} does not match scores shape {scores.shape} and topk {topk}"
                 probs = scores.gather(1, top_indices)
+                agreement = RoutingReplay.agreement
+                if agreement is not None and agreement.buckets is not None:
+                    with torch.no_grad():
+                        _, natural = _compute_topk_for_current_router(
+                            old_compute_topk, scores, topk, num_groups=num_groups, group_topk=group_topk
+                        )
+                        agreement.observe(ROUTING_REPLAY.router, scores, natural, top_indices, probs)
             elif routing_replay_stage == "replay_backward":
                 top_indices = ROUTING_REPLAY.pop_backward()
                 assert (
@@ -220,7 +229,7 @@ def get_routing_replay_compute_topk(old_compute_topk):
 
 def register_routing_replay(module):
     if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1" and not hasattr(module, "routing_replay"):
-        module.routing_replay = RoutingReplay()
+        module.routing_replay = RoutingReplay(module)
         _install_router_replay_bridge(module)
 
         def pre_forward_hook(*args, **kwargs):

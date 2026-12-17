@@ -1238,6 +1238,18 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--routing-agreement-interval",
+                type=int,
+                default=0,
+                help="Compare natural and replayed MoE routes every N actor rollouts starting at 0 (0 disables).",
+            )
+            parser.add_argument(
+                "--routing-agreement-jsonl",
+                type=str,
+                default=None,
+                help="Per-layer diagnostics file. Defaults to routing_agreement.jsonl in the metrics or save directory.",
+            )
+            parser.add_argument(
                 "--routing-replay-prefetch-microbatches",
                 type=int,
                 default=1,
@@ -2241,6 +2253,14 @@ def slime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    if getattr(args, "routing_agreement_interval", 0):
+        if args.routing_agreement_interval < 0:
+            raise ValueError("--routing-agreement-interval must be non-negative")
+        if not args.use_routing_replay:
+            raise ValueError("--routing-agreement-interval requires routing replay")
+        if getattr(args, "moe_router_fusion", False):
+            raise ValueError("Routing agreement requires the unfused router replay hook")
 
     if getattr(args, "opd_objective", "sampled") != "sampled" or getattr(args, "opd_config", None):
         from slime.opd.config import configure

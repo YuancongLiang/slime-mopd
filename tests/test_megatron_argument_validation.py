@@ -636,6 +636,22 @@ def test_removed_queue_flags_are_rejected(monkeypatch, flag):
 
 
 @pytest.mark.unit
+def test_routing_agreement_requires_replayable_topk(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    with pytest.raises(ValueError, match="non-negative"):
+        module.slime_validate_args(make_slime_validate_args(routing_agreement_interval=-1))
+    with pytest.raises(ValueError, match="requires routing replay"):
+        module.slime_validate_args(make_slime_validate_args(routing_agreement_interval=1))
+    options = dict(
+        routing_agreement_interval=2, use_rollout_routing_replay=True, routing_replay_prefetch_microbatches=1
+    )
+    with pytest.raises(ValueError, match="unfused"):
+        module.slime_validate_args(make_slime_validate_args(**options, moe_router_fusion=True))
+    args, _ = module.slime_validate_args(make_slime_validate_args(**options))
+    assert args.use_routing_replay and args.routing_agreement_interval == 2
+
+
+@pytest.mark.unit
 def test_slime_validate_args_preserves_explicit_start_rollout_id(monkeypatch):
     """``--start-rollout-id`` is only a fallback when the user did not set it."""
     module = load_slime_arguments_module(monkeypatch)

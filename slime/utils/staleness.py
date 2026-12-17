@@ -8,7 +8,11 @@ def fully_async_metrics_enabled(args) -> bool:
 
 
 def sample_staleness(sample: Sample, current_weight_version: int) -> int | None:
-    versions = sample.weight_versions or []
+    return version_staleness(sample.weight_versions, current_weight_version)
+
+
+def version_staleness(versions, current_weight_version: int) -> int | None:
+    """Use the oldest generation version, skipping incomplete or future histories."""
     if not versions or any(not str(v).isascii() or not str(v).removeprefix("-").isdigit() for v in versions):
         return None
     numeric_versions = [int(v) for v in versions]

@@ -80,6 +80,8 @@ class BatchBuilder:
                 "use_rollout_routing_replay",
             )
         }
+        if getattr(self.args, "routing_agreement_interval", 0):
+            configuration["routing_agreement_interval"] = self.args.routing_agreement_interval
         identity = {
             "version": 1,
             "raw_digest": self.raw_ref.manifest.digest,
@@ -466,7 +468,14 @@ class BatchBuilder:
                 if any(sample.opd_target is None for sample in samples):
                     raise ValueError("Full-vocabulary MOPD batch has samples without teacher targets")
                 train_data["opd_targets"] = [sample.opd_target for sample in samples]
-                train_data["weight_versions"] = [sample.weight_versions for sample in samples]
+
+        interval = getattr(self.args, "routing_agreement_interval", 0)
+        sampled = interval and self.rollout_id % interval == 0
+        if "opd_targets" in train_data or sampled:
+            train_data["weight_versions"] = [sample.weight_versions for sample in samples]
+        if sampled and dead_sample_indices and routing_replay_enabled:
+            # The zero-filled fallback for uncaptured samples is ambiguous for top-1.
+            train_data["routing_capture_present"] = routed_experts_present
 
         if samples[0].metadata is not None:
             train_data["source_names"] = [get_source(sample) for sample in samples]
@@ -516,6 +525,7 @@ class BatchBuilder:
             "opd_targets",
             "opd_domains",
             "weight_versions",
+            "routing_capture_present",
         ]
         if transport == "straw":
             from straw.protocol import digest

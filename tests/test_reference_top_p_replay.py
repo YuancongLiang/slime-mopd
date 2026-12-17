@@ -95,7 +95,14 @@ def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(monkeypatc
     assert actor_log_prob - replay_ref_a == pytest.approx(math.log(1.5))
 
     # The training path must request full normalization for ref_log_probs.
-    train_actor = _actor_methods()["train_actor"]
+    # train_actor owns the optional MOPD prefetch context. The delegated
+    # training body owns reference scoring and the actor replay context.
+    methods = _actor_methods()
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_train_actor"
+        for node in ast.walk(methods["train_actor"])
+    )
+    train_actor = methods["_train_actor"]
     reference_calls = [
         node
         for node in ast.walk(train_actor)

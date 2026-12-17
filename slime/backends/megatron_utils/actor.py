@@ -610,7 +610,15 @@ class MegatronTrainRayActor(TrainRayActor):
                 from slime.opd.expert_parallel import ep_targets
 
                 target_context = ep_targets(self.args, self.model[0], rollout_data)
-            with timer("actor_train"), replay_context, target_context:
+            agreement_context = nullcontext()
+            interval = getattr(self.args, "routing_agreement_interval", 0)
+            if interval and rollout_id % interval == 0:
+                from slime.utils.routing_agreement import RoutingAgreement
+
+                agreement_context = RoutingAgreement(
+                    self.args, self.weight_updater.weight_version, accelerator.device()
+                ).activate()
+            with timer("actor_train"), replay_context, target_context, agreement_context:
                 train(
                     rollout_id,
                     self.model,

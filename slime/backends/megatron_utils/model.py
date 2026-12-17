@@ -32,6 +32,7 @@ from slime.observability import logging_utils, train_metric_utils
 from slime.utils import accelerator
 from slime.observability.opd_timing import backward_timing, sampled_head
 from slime.utils.memory_utils import clear_memory
+from slime.utils.routing_replay import RoutingReplay
 
 from .arguments import use_gloo_process_groups
 from .checkpoint import load_checkpoint, save_checkpoint
@@ -626,6 +627,7 @@ def train_one_step(
                     "opd_targets",
                     "_opd_cpu_inputs",
                     "weight_versions",
+                    *(["routing_capture_present"] if RoutingReplay.agreement is not None else []),
                     "rollout_mask_sums",
                     # Only present when dumping train debug data; lets the loss
                     # snapshot each sample's log_probs keyed by rollout position.
@@ -637,6 +639,8 @@ def train_one_step(
         )
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
+            if RoutingReplay.agreement is not None:
+                RoutingReplay.agreement.prepare(batch)
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
@@ -975,12 +979,18 @@ def train(
 
                     check_mtp_loss(mtp_losses.sum().item())
 
-        # per train step log.
-        if (
+        # All actor ranks participate once, including pipeline stages without MoE.
+        log_rank = (
             mpu.get_data_parallel_rank(with_context_parallel=True) == 0
             and mpu.get_tensor_model_parallel_rank() == 0
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
-        ):
+        )
+        agreement = RoutingReplay.agreement
+        if agreement is not None and step_id == num_steps_per_rollout - 1:
+            agreement.reduce()
+
+        # per train step log.
+        if log_rank:
             accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
@@ -1000,6 +1010,8 @@ def train(
             # Per-step gbs — uneven step sizes are easy to miss without this.
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
             log_dict["train/step"] = accumulated_step_id
+            if agreement is not None and step_id == num_steps_per_rollout - 1:
+                log_dict.update(agreement.report(rollout_id, accumulated_step_id))
             logging_utils.log(args, log_dict, step_key="train/step")
 
             if args.ci_test and "train/train_rollout_logprob_abs_diff" in log_dict:
