@@ -73,7 +73,14 @@ group slots across workers, with quotient/remainder allocation. Each worker must
 
 ## Staleness and throughput
 
-If version $v$ is currently served and a group's oldest generated token used version $u$, its staleness is $v-u$. A freshly completed response can still be stale if its prefix began earlier. straw prioritizes completed groups, then partial groups, then fresh prompts; within a stage, older generated-token versions come first, with FIFO ties. Ordering does not automatically discard stale samples.
+If version $v$ is currently served and a group's oldest generated token used version $u$, its staleness is $v-u$. A freshly completed response can still be stale if its prefix began earlier. straw prioritizes completed groups, then partial groups, then fresh prompts; within a stage, older generated-token versions come first, with FIFO ties. The default behavior only records ages.
+
+For fully async rollout, `--max-rollout-staleness 2` admits groups aged 0, 1 or 2 publications before dynamic filtering. Both local and distributed collectors use the version installed by the learner on the updatable serving engines. The oldest token across all attempts, segments and in-place version spans determines the group's age. Missing, invalid, future or inconsistent versions and version regressions on restore fail the run.
+
+* The default `--stale-rollout-action requeue` regenerates all attempts from their original prompts. Use `--stale-rollout-action drop` to discard them instead.
+* Workers cancel stale in-flight groups on publication. SGLang reports progress through sparse streaming updates. Custom generators should expose version history as tokens arrive to enable early cancellation. With `--no-stale-rollout-early-abort`, admission checks and the ban on continuing stale partials still apply.
+* `--max-stale-rollout-groups` bounds replacements separately from service failures. Its default is `max(64, 8 * rollout_batch_size)` per batch.
+* Under `rollout/staleness/`, track `accepted_age_0`, `accepted_age_1`, `accepted_age_2` and `accepted_age_3_plus` per accepted Sample, `rejected_groups`, `rejected_ratio`, `discarded_tokens` and `early_abort_groups`. `estimated_saved_tokens` measures the remaining response budget for unfinished attempts at cancellation. Sparse updates and early EOS make actual savings uncertain.
 
 If producers sustainably generate $\lambda$ accepted groups/s and training consumes $\mu$, throughput cannot exceed $\min(\lambda,\mu)$. With $\lambda>\mu$, an unbounded backlog grows at roughly $\lambda-\mu$; backpressure is needed. In a stable queue, Little's-law accounting gives $L=\lambda W_q$ for mean queued group count $L$ and time in that queue $W_q$. More producers are useful only while the rest of the system can consume their output.
 

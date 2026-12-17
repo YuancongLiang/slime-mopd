@@ -23,7 +23,14 @@ from slime.rollout.sample_hooks import set_current_rollout_id
 from slime.utils.cleanup import Cleanup
 from slime.utils.http_utils import init_http_client
 from slime.utils.misc import load_function
-from slime.utils.staleness import fully_async_metrics_enabled
+from slime.utils.staleness import (
+    check_version_floor,
+    fully_async_metrics_enabled,
+    group_staleness,
+    published_version,
+    require_version,
+    staleness_enabled,
+)
 
 from .utils import Lock, add_default_ray_env_vars
 
@@ -201,7 +208,10 @@ class RolloutManager:
         # parallelism and memory limits still come from the new attempt.
         weight_version = getattr(args, "update_weight_start_version", 0)
         if deployment.reused:
-            weight_version = ray.get(self.serving.get_weight_version.remote(allow_inconsistent=True)) or 0
+            if staleness_enabled(args):
+                weight_version = check_version_floor(ray.get(self.serving.get_weight_version.remote()), weight_version)
+            else:
+                weight_version = ray.get(self.serving.get_weight_version.remote(allow_inconsistent=True)) or 0
         resume = TrainingResume(
             self.recovery.restore_plan if self.recovery is not None else deployment.restore_plan,
             self.recovery.checkpoint if self.recovery is not None else None,
@@ -253,13 +263,31 @@ class RolloutManager:
         return None
 
     def weights_published(self):
+        producer = getattr(self.data_source, "consumers", {}).get("fully_async")
+        if staleness_enabled(self.args):
+            # Called only after all learner ranks (including disk reload)
+            # succeeded, before starting or resuming rollout admission.
+            current = require_version(self.get_weight_version())
+            floor = require_version(getattr(self, "training_weight_version", 0), source="learner")
+            previous = getattr(self, "weight_version", None)
+            if previous is not None:
+                floor = max(floor, previous)
+            if current <= floor:
+                raise ValueError(f"Serving weight version did not advance after learner publication: {floor} -> {current}")
+            if hasattr(self.data_source, "record_weight_version"):
+                self.data_source.record_weight_version(current)
+            if producer is not None:
+                producer.publish_weight_version(current)
+            self.weight_version = self.args.rollout_weight_version = current
+            # A restored source can retain a different Namespace from the manager.
+            if hasattr(self.data_source, "args"):
+                self.data_source.args.rollout_weight_version = current
         # A restored checkpoint may reuse a step number or a serving version.
         # Never reuse a previous process's bootstrap namespace.
         version = uuid.uuid4().hex
         self.args.rollout_environment_run_version = version
         # A reattached manager replaces its Namespace, while the live
         # scheduler/producer still owns the pre-recovery Namespace.
-        producer = getattr(self.data_source, "consumers", {}).get("fully_async")
         if producer is not None:
             producer.args.rollout_environment_run_version = version
 
@@ -373,6 +401,16 @@ class RolloutManager:
     def _generate(self, rollout_id, start_time):
         if self.recovery is not None and rollout_id in self.recovery.batches:
             batch = self.recovery.batches[rollout_id]
+            if staleness_enabled(self.args):
+                # A retained trainer batch has already committed its selection.
+                # Replacing just one group would invalidate checkpoint replay.
+                version = published_version(self.args)
+                age = group_staleness(self.recovery.load_raw(rollout_id), version)
+                if age > self.args.max_rollout_staleness:
+                    raise RuntimeError(
+                        f"Retained training batch {rollout_id} age {age} exceeds --max-rollout-staleness. "
+                        "Restore the joint checkpoint to regenerate prompts"
+                    )
             logger.info("Replaying retained rollout %s with the current trainer parallelism", rollout_id)
             if batch.converted is not None:
                 # Conversion already succeeded: reuse rewards and tokens and
@@ -586,7 +624,13 @@ class RolloutManager:
             )
             metrics = None
         else:
-            if fully_async_metrics_enabled(self.args):
+            if staleness_enabled(self.args):
+                actual = require_version(self.get_weight_version())
+                if actual != published_version(self.args):
+                    raise ValueError(
+                        f"Serving weight version {actual} differs from learner publication {self.weight_version}"
+                    )
+            elif fully_async_metrics_enabled(self.args):
                 # The training loop keeps serving weights fixed while collecting
                 # this batch. Query only the updatable model.
                 server = self._get_updatable_server()

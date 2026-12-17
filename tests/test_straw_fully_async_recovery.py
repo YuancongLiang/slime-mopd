@@ -42,11 +42,23 @@ def _prefix(sample):
     }
 
 
+def _fresh_only(args, group):
+    assert all(s.weight_versions == [str(args.rollout_weight_version)] for s in iter_samples(group))
+    return True
+
+
 async def _generate_with_interrupt(args, sample, sampling_params):
     # One group completes, one persists a prefix, all other work stays in flight.
     # Gates are task identities, so node/actor scheduling cannot move the boundary.
     if sample.group_index > 1:
         await asyncio.Event().wait()
+    if getattr(args, "max_rollout_staleness", None) is not None:
+        if args.test_recovery_phase == "resume":
+            assert not sample.tokens and not sample.weight_versions and not sample.response_length
+            assert not sample.metadata.get("reward_calls") and sample.rollout_routed_experts is None
+            sample.weight_versions = [str(args.rollout_weight_version)]
+            return await _generate_locally(args, sample, sampling_params)
+        sample.weight_versions = [str(args.rollout_weight_version)]
     if args.test_recovery_phase == "interrupt":
         if sample.response_length:
             await asyncio.Event().wait()
@@ -89,7 +101,7 @@ async def _reward_once(args, sample):
     return float(sample.index % 2)
 
 
-def _run_job(directory, phase, online_gc):
+def _run_job(directory, phase, online_gc, bounded=False):
     import ray
     from ray.cluster_utils import Cluster
     from straw.protocol import Lease, RecordSetRef
@@ -112,6 +124,10 @@ def _run_job(directory, phase, online_gc):
     args.custom_rm_path = "test_straw_fully_async_recovery._reward_once"
     args.group_rm = False
     args.test_recovery_phase = phase
+    if bounded:
+        args.max_rollout_staleness = 0
+        args.rollout_weight_version = 7 if phase == "interrupt" else 8
+        args.dynamic_sampling_filter_path = "test_straw_fully_async_recovery._fresh_only"
     cluster = Cluster()
     source = None
     try:
@@ -120,6 +136,11 @@ def _run_job(directory, phase, online_gc):
         ray.init(address=cluster.address, runtime_env={"env_vars": {"PYTHONPATH": os.environ["PYTHONPATH"]}})
         source = QueueDataSource(args, restore_plan=restore_plan)
         controller = source.controller
+        if bounded:
+            if phase == "resume":
+                with pytest.raises(ValueError, match="regressed"):
+                    source.record_weight_version(6)
+            source.record_weight_version(args.rollout_weight_version)
         if phase == "interrupt":
             failure = []
 
@@ -167,6 +188,17 @@ def _run_job(directory, phase, online_gc):
         samples = list(iter_samples(load_rollout_samples(result.samples)))
         assert sorted(sample.index for sample in samples) == [0, 1, 2, 3]
         assert all(sample.response_length == 2 and sample.metadata["reward_calls"] == 1 for sample in samples)
+        if bounded:
+            assert result.metrics["rollout/staleness/rejected_groups"] == 2
+            assert result.metrics["rollout/staleness/discarded_tokens"] == 6
+            assert result.metrics["rollout/staleness/accepted_age_0"] == 4
+            assert all(s.weight_versions == ["8"] for s in samples)
+            assert all(s._queue_source_positions == [before["receipt"]["position"]] for s in samples[2:])
+            assert result.metrics["rollout/dynamic_filter/dropped_groups"] == 0
+            write_report(
+                root / "resumed.json", {"samples": len(samples), "accepted_groups": 2, "online_gc": online_gc}
+            )
+            return
         for sample in samples[:2]:
             assert sample.metadata["resumed_prefix"] == before["prefixes"][sample.index]
             lease = sample.metadata["resumed_lease"]
@@ -242,20 +274,22 @@ def _kill_job(process):
     return {child.pid for child in owned}
 
 
-@pytest.mark.parametrize("online_gc", [False, True], ids=["retain", "online-gc"])
-def test_fully_async_sigkill_and_restart_preserves_results_and_prefixes(tmp_path, online_gc):
+@pytest.mark.parametrize(
+    "online_gc,bounded", [(False, False), (True, False), (True, True)], ids=["retain", "online-gc", "staleness"]
+)
+def test_fully_async_sigkill_and_restart_preserves_results_and_prefixes(tmp_path, online_gc, bounded):
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), str(Path(__file__).resolve().parents[1])]),
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
     }
-    code = "from test_straw_fully_async_recovery import _run_job; import sys; _run_job(sys.argv[1], sys.argv[2], sys.argv[3] == 'True')"
+    code = "from test_straw_fully_async_recovery import _run_job; import sys; _run_job(sys.argv[1], sys.argv[2], sys.argv[3] == 'True', sys.argv[4] == 'True')"
     for phase in ("interrupt", "resume"):
         log_path = tmp_path / f"{phase}.log"
         with log_path.open("w") as log:
             process = subprocess.Popen(
-                [sys.executable, "-u", "-c", code, str(tmp_path), phase, str(online_gc)],
+                [sys.executable, "-u", "-c", code, str(tmp_path), phase, str(online_gc), str(bounded)],
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,

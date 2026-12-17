@@ -341,7 +341,12 @@ def resolve_checkpoint(args):
             )
         args.ckpt_step, args.start_rollout_id, args.load = step, step + 1, str(root)
         # Also seed the counter when an older model has no queue snapshot.
-        args.update_weight_start_version = value["weight_version"] if value is not None else step + 1
+        if getattr(args, "max_rollout_staleness", None) is not None and value is not None:
+            from slime.utils.staleness import require_version
+
+            args.update_weight_start_version = require_version(value.get("weight_version"), source="checkpoint")
+        else:
+            args.update_weight_start_version = value["weight_version"] if value is not None else step + 1
         session["restore"] = {"directory": str(root), "step": step}
     args.save = str(save_root)
     return args, RestorePlan(mode, str(save_root), expected_session, session, session["queue_id"], dataset_cursor)

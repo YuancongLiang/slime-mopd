@@ -43,15 +43,23 @@ from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.rollout.base_types import (
     RolloutFnTrainOutput,
     finalize_rollout_groups,
+    iter_samples,
     prepare_retry_group,
     should_requeue_interrupted_group,
 )
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.rollout.retry import ResamplingBudget
 from slime.rollout.sglang_rollout import GenerateState, generate_and_rm_group
+from slime.rollout.staleness import (
+    StalenessBudget,
+    check_restored_version,
+    generation_guard,
+    return_stale_group,
+)
 from slime.utils.async_utils import run
 from slime.utils.http_utils import get_rollout_num_engines
 from slime.utils.misc import load_function
+from slime.utils.staleness import staleness_enabled
 from slime.utils.types import Sample
 
 __all__ = [
@@ -69,6 +77,10 @@ def _get_worker(args, data_buffer):
         data_buffer.consumers = {}
     worker = data_buffer.consumers.get("fully_async")
     if worker is None:
+        if staleness_enabled(args):
+            restored = getattr(data_buffer, "_restored_consumers", {}).get("fully_async")
+            if restored is not None:
+                check_restored_version(restored.get("scheduler", restored), args)
         if hasattr(data_buffer, "reader_config"):
             from slime.rollout.fully_async_distributed import DistributedRollout
 
@@ -108,10 +120,12 @@ class AsyncRolloutWorker:
         # is already waiting to be consumed.
         # None is a retry notification. The actual group belongs to the data
         # buffer again and must not be discarded by the batch collector.
-        self.output_queue: queue.Queue[tuple[int, list[Sample] | None]] = queue.Queue()
+        self.output_queue: queue.Queue[tuple[int, list[Sample] | dict | None]] = queue.Queue()
         self.poll_interval = 0.01
         self.worker_thread: threading.Thread | None = None
         self.state = GenerateState(args)
+        self.guard = generation_guard(args, data_buffer)
+        self.loop = None
 
     # -- public --------------------------------------------------------------
 
@@ -135,15 +149,26 @@ class AsyncRolloutWorker:
         with self.condition:
             self.paused = False
 
+    def publish_weight_version(self, version):
+        if self.error is not None:
+            raise self.error
+        if self.loop is None:
+            raise RuntimeError("Generation loop has not started")
+        asyncio.run_coroutine_threadsafe(self.guard.publish(version), self.loop).result(timeout=30)
+
     def state_dict(self):
         if not self.admission_paused or self.active:
             raise RuntimeError("Pause generation before saving worker state")
         with self.output_queue.mutex:
-            return {"ready": list(self.output_queue.queue)}
+            state = {"ready": list(self.output_queue.queue)}
+            if self.guard:
+                state["weight_version"] = self.guard.version
+            return state
 
     def load_state_dict(self, state):
         if self.worker_thread is not None:
             raise RuntimeError("Restore worker state before starting generation")
+        check_restored_version(state, self.args)
         for result in state["ready"]:
             self.output_queue.put(result)
 
@@ -154,7 +179,7 @@ class AsyncRolloutWorker:
             if self.worker_thread.is_alive():
                 raise TimeoutError("Generation did not stop within 35 seconds")
 
-    def get_completed_groups(self, limit: int | None = None) -> list[tuple[int, list[Sample] | None]]:
+    def get_completed_groups(self, limit: int | None = None) -> list[tuple[int, list[Sample] | dict | None]]:
         """Pop up to ``limit`` completions or retry notifications (all of them when ``None``).
 
         Callers that only need a fixed number of groups must pass ``limit`` —
@@ -162,7 +187,7 @@ class AsyncRolloutWorker:
         these groups are fully generated and reward-scored, with their prompts
         already consumed from ``data_buffer``.
         """
-        completed: list[tuple[int, list[Sample] | None]] = []
+        completed: list[tuple[int, list[Sample] | dict | None]] = []
         while limit is None or len(completed) < limit:
             try:
                 completed.append(self.output_queue.get_nowait())
@@ -185,7 +210,14 @@ class AsyncRolloutWorker:
                 self.running = False
                 self.condition.notify_all()
 
+    async def _generate_group(self, group):
+        def generate():
+            return generate_and_rm_group(self.args, group, sampling_params=self.state.sampling_params.copy(), evaluation=False)
+
+        return await self.guard.generate(group, generate) if self.guard else await generate()
+
     async def _loop(self) -> None:
+        self.loop = asyncio.get_running_loop()
         active_tasks: set[asyncio.Task] = set()
         max_concurrent = self.concurrency
         gid_counter = 0
@@ -231,14 +263,7 @@ class AsyncRolloutWorker:
                     for group in groups:
                         gid = gid_counter
                         gid_counter += 1
-                        task = asyncio.create_task(
-                            generate_and_rm_group(
-                                self.args,
-                                group,
-                                sampling_params=self.state.sampling_params.copy(),
-                                evaluation=False,
-                            )
-                        )
+                        task = asyncio.create_task(self._generate_group(group))
                         task.add_done_callback(self._make_done_cb(gid, group))
                         active_tasks.add(task)
 
@@ -277,13 +302,21 @@ class AsyncRolloutWorker:
             except Exception as error:
                 self.error = error
                 return
+            if self.guard and isinstance(result, dict):
+                self.output_queue.put((gid, result))
+                return
             if not isinstance(result, list):
                 self.error = TypeError(f"generate_and_rm_group returned {type(result).__name__}, expected list")
                 return
             # The early weight-update exit may return untouched PENDING inputs.
             if should_requeue_interrupted_group(result):
                 try:
-                    self.data_buffer.add_samples([prepare_retry_group(retry_group, result)])
+                    retry = prepare_retry_group(retry_group, result)
+                    if self.guard:
+                        first = next(iter_samples(result))
+                        if hasattr(first, "_staleness_prompt"):
+                            next(iter_samples(retry))._staleness_prompt = first._staleness_prompt
+                    self.data_buffer.add_samples([retry])
                 except Exception as error:
                     self.error = error
                     return
@@ -299,6 +332,7 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
     filters_enabled = bool(
         getattr(args, "dynamic_sampling_filter_path", None) or getattr(args, "rollout_sample_filter_path", None)
     )
+    stale = StalenessBudget(args, rollout_id) if staleness_enabled(args) else None
     budget = ResamplingBudget(args, rollout_id)
     worker = _get_worker(args, data_buffer)
     worker.resume()
@@ -332,6 +366,18 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
         drained = 0
         for _gid, group in worker.get_completed_groups(limit=target - len(collected)):
             drained += 1
+            if stale and group is not None:
+                try:
+                    if isinstance(group, dict):  # Already returned by the generation loop.
+                        stale.reject(group)
+                        continue
+                    if stale.stale(group):
+                        stale.reject(await asyncio.to_thread(return_stale_group, args, data_buffer, group))
+                        continue
+                    vars(next(iter_samples(group))).pop("_staleness_prompt", None)
+                except Exception:
+                    worker.pause(drain=False)
+                    raise
             verdict = (
                 DynamicFilterOutput(False, "interrupted")
                 if group is None
@@ -339,6 +385,8 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
             )
             metric_gatherer.on_group_completed(verdict)
             if verdict.keep:
+                if stale:
+                    stale.accept(group)
                 budget.accept()
                 if args.rollout_data_transport == "straw":
                     group = await publish_rollout_async(
@@ -393,6 +441,9 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
     metrics["rollout/dynamic_filter/dropped_groups"] = dropped_count
     metrics["rollout/dynamic_filter/dropped_ratio"] = dropped_count / (len(collected) + dropped_count)
     metrics.update(metric_gatherer.collect())
+    if stale:
+        metrics.update(stale.metrics(len(collected) + dropped_count))
+        filters_enabled = True
     if args.rollout_sample_filter_path is not None:
         # Preserve the calling thread/context of custom batch hooks.
         output = finalize_rollout_groups(

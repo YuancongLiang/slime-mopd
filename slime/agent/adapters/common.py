@@ -29,6 +29,7 @@ from aiohttp import web
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import REPLAY_FIELDS, TrajectoryManager, TurnRecord
 from slime.observability.trace_utils import TraceHandle, bind_trace_carrier, build_sglang_meta_trace_attrs, trace_span
+from slime.utils.http_utils import current_generation
 from slime.utils.score_centering import score_centering_request
 from slime.utils.types import Sample
 
@@ -55,6 +56,7 @@ class Session:
     apply_chat_template_kwargs: dict = dataclasses.field(default_factory=dict)
     prompt_prefixes: list[PromptPrefix] = dataclasses.field(default_factory=list)
     trace: TraceHandle | None = None
+    generation: Any = dataclasses.field(default=None, repr=False, compare=False)
 
 
 @dataclasses.dataclass
@@ -289,11 +291,15 @@ class BaseAdapter:
             max_context_tokens=int(max_context_tokens or 0),
             apply_chat_template_kwargs=dict(apply_chat_template_kwargs or {}),
             trace=trace,
+            generation=current_generation.get(),
         )
 
     async def shutdown_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
         """Mark a sid closed and drain its in-flight turn tasks."""
         self.closed.add(sid)
+        progress = getattr(self.store.get(sid), "generation", None)
+        if progress is not None and progress.cancelled:
+            wait_timeout = 0
         tasks = [t for t in self.inflight.pop(sid, ()) if not t.done()]
         if not tasks:
             return
@@ -606,6 +612,12 @@ async def call_sglang_generate(
                     if target
                     else nullcontext()
                 )
+                progress = getattr(session, "generation", None)
+                tracked = progress is not None and progress.guard.early
+                if tracked:
+                    from slime.rollout.sglang_progress import read_generation, stream_payload
+
+                    payload = stream_payload(payload, progress)
                 with request_trace as span:
                     async with sess.post(f"{sglang_url}/generate", json=payload, headers=headers) as r:
                         if span is not None:
@@ -621,7 +633,7 @@ async def call_sglang_generate(
                                 text,
                             )
                             raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
-                        data = await r.json(content_type=None)
+                        data = await read_generation(r.content, progress) if tracked else await r.json(content_type=None)
                     if span is not None:
                         span.update(build_sglang_meta_trace_attrs(data.get("meta_info") or {}))
                 meta = data.get("meta_info") or {}
@@ -677,6 +689,10 @@ async def call_sglang_generate(
                         trace_span(target, "partial_rollout_backoff", record_error=False) if target else nullcontext()
                     ):
                         await asyncio.sleep(0.1)
+    except ValueError as error:
+        if (progress := getattr(session, "generation", None)) is not None:
+            progress.error = error
+        raise
     except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         # free the sglang slot eagerly on client cancel/timeout, else the
         # orphaned generation keeps occupying KV until its own length cap

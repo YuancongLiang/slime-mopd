@@ -305,6 +305,15 @@ class Sample:
                 raise ValueError("non-trainable response tokens should not pass rollout log probabilities.")
             log_probs = [0.0] * len(tokens)
 
+        if tokens and trainable and getattr(args, "max_rollout_staleness", None) is not None:
+            from .staleness import generation_versions
+
+            meta = meta_info or {}
+            count = meta.get("output_token_logprobs_length", len(tokens))
+            self.weight_versions.extend(generation_versions(meta, count))
+            if not hasattr(self, "_generated_tokens"):
+                self._generated_tokens = self.effective_response_length
+            self._generated_tokens += len(tokens)
         previous_response_length = self.response_length
         if tokens and getattr(args, "use_score_centering", False) and getattr(args, "rollout_top_p", 1.0) == 1.0:
             from .score_centering import extract_sampler_topk
@@ -491,7 +500,7 @@ class Sample:
         # Collect prefix cache statistics
         self.prefix_cache_info.add(meta_info=meta_info)
 
-        if new_token_count > 0 and "weight_version" in meta_info:
+        if new_token_count > 0 and "weight_version" in meta_info and getattr(args, "max_rollout_staleness", None) is None:
             self.weight_versions.append(meta_info["weight_version"])
 
         match meta_info["finish_reason"]["type"]:

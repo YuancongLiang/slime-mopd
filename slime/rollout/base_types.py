@@ -71,6 +71,14 @@ def finalize_rollout_groups(args, rollout_id, groups, metrics=None, *, controlle
             sample._queue_receipt["position"] for sample in iter_samples(groups) if hasattr(sample, "_queue_receipt")
         }
         load_function(args.rollout_sample_filter_path)(args, groups)
+        if getattr(args, "max_rollout_staleness", None) is not None:
+            from slime.rollout.staleness import accepted_age_counts
+            from slime.utils.staleness import published_version
+
+            # The batch hook can remove or replace samples after admission.
+            counts = accepted_age_counts(groups, published_version(args), args.max_rollout_staleness)
+            if metrics is not None:
+                metrics.update(counts)
         selected = {
             sample._queue_receipt["position"] for sample in iter_samples(groups) if hasattr(sample, "_queue_receipt")
         }

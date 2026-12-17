@@ -49,6 +49,7 @@ from slime.data.transport import (
     unpack_rollout_payload,
 )
 from slime.rollout.base_types import iter_samples
+from slime.utils.staleness import check_version_floor, staleness_enabled
 from slime.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -640,7 +641,11 @@ class RolloutQueueController:
             raise RuntimeError("Whole-job replay requires automatic WAL recovery selection")
         with self._producer_lock, self._training_lock:
             state = self._training_state()
-            if state.get("conversion_started") or state["processed_cursor"] or state["processed_positions"]:
+            # With bounded staleness the collector can dispose of already
+            # committed candidates before the first training conversion.
+            if state.get("conversion_started") or (
+                not staleness_enabled(self.args) and (state["processed_cursor"] or state["processed_positions"])
+            ):
                 raise RuntimeError(
                     "Queue-only recovery is limited to an interrupted first rollout; "
                     "restore matching model/optimizer and rollout checkpoints after batch conversion begins"
@@ -654,6 +659,8 @@ class RolloutQueueController:
                 receipt
                 for receipt in self.queue.commits
                 if receipt["task_id"].startswith("prompt:") and receipt["position"] not in superseded
+                and receipt["position"] >= state["processed_cursor"]
+                and receipt["position"] not in state["processed_positions"]
             ]
             with self._writer_lock:
                 return self.codec.publish(receipts, submission_id=f"recover-job:{self.execution_id}")
@@ -1181,7 +1188,9 @@ class QueueReader(DataSource):
                 source_positions.add(origin["position"])
             fields = {
                 "input_ref": asdict(ref),
-                "priority": 2 if ready else 1 if partial else 0,
+                # A stale retry is a fresh prompt, but must not get stuck
+                # behind an entire refill of never-attempted prompts.
+                "priority": 2 if ready else 1 if partial or staleness_enabled(self.args) else 0,
                 "scheduling_key": scheduling_key,
                 "metadata": {
                     "stage": "ready" if ready else "partial" if partial else "fresh",
@@ -1310,6 +1319,17 @@ class QueueDataSource(QueueReader):
             reader_id = f"{self.reader_generation}:{reader_id}"
         return QueueReaderConfig(self.args, self.controller, reader_id, len(self))
 
+    def record_weight_version(self, version):
+        # Use a stable WAL consumer independent of reader/manager incarnations.
+        # Checkpoint rewind resets this journal along with all generated tokens.
+        key = "fully-async-weight-version"
+        state = ray.get(self.controller.reader_metadata.remote(key))
+        if state:
+            check_version_floor(version, state["version"])
+        elif self.restore_plan.mode == "resume":
+            raise ValueError("Cannot compare restored Straw history without a saved serving weight version")
+        ray.get(self.controller.reader_metadata.remote(key, {"version": version}))
+
     def manager_state(self):
         # Pending tasks and the producer cursor remain in the live controller.
         # Restoring a manager must not rewind that shared queue to an old snapshot.
@@ -1420,6 +1440,9 @@ class QueueDataSource(QueueReader):
         if state["configuration"].get("queue_id", self.data_config["queue_id"]) != self.data_config["queue_id"]:
             raise ValueError("Data source checkpoint belongs to a different queue namespace")
         if rewind:
+            scheduler = state["consumers"].get("fully_async", {}).get("scheduler")
+            if staleness_enabled(self.args) and scheduler and "weight_version" in scheduler:
+                check_version_floor(getattr(self.args, "update_weight_start_version", None), scheduler["weight_version"])
             if state["configuration"].get("dataset") != self.data_config.get("dataset"):
                 raise ValueError("Data source checkpoint differs in dataset identity/configuration")
             if Path(value["root"]).resolve() != Path(self.args.rollout_data_dir).resolve():

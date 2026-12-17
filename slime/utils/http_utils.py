@@ -6,10 +6,13 @@ import os
 import random
 import socket
 import ssl
+from contextvars import ContextVar
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+current_generation = ContextVar("rollout_generation", default=None)
 
 SLIME_HOST_IP_ENV = "SLIME_HOST_IP"
 
@@ -186,7 +189,7 @@ class _ShardedHTTPTransport(httpx.AsyncBaseTransport):
         await asyncio.gather(*(transport.aclose() for transport in self._transports))
 
 
-async def _post(client, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+async def _post(client, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None, progress=None):
     retry_count = 0
     while retry_count < max_retries:
         response = None
@@ -194,6 +197,16 @@ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None
             request_kwargs = {"json": payload or {}, "headers": headers}
             if timeout is not None:
                 request_kwargs["timeout"] = timeout
+            if progress is not None:
+                from slime.rollout.sglang_progress import read_generation
+
+                async with client.stream("POST", url, **request_kwargs) as stream:
+                    if stream.is_error:
+                        await stream.aread()
+                    stream.raise_for_status()
+                    # Leave score-centering payloads in their native format.
+                    # Sample.append_response_tokens decodes them locally.
+                    return await read_generation(stream.aiter_lines(), progress)
             response = await client.post(url, **request_kwargs)
             response.raise_for_status()
             content = await response.aread()
@@ -207,6 +220,8 @@ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None
             except json.JSONDecodeError:
                 output = content.decode() if isinstance(content, bytes) else content
         except Exception as e:
+            if progress is not None and not isinstance(e, httpx.HTTPError):
+                raise
             retry_count += 1
 
             if isinstance(e, httpx.HTTPStatusError):
@@ -334,6 +349,19 @@ def _init_ray_distributed_post(args):
 
 
 async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+    progress = current_generation.get()
+    if (
+        progress is not None and url.endswith("/generate") and isinstance(payload, dict)
+        and progress.is_student_endpoint(url)
+        and payload.get("return_logprob") and "sampling_params" in payload and not payload.get("stream")
+    ):
+        # Keep progress and request-scoped cancellation on the generation loop.
+        from slime.rollout.sglang_progress import tracked_post
+
+        return await tracked_post(
+            _post, _http_client, url, payload, progress, max_retries=max_retries, headers=headers,
+            timeout=timeout, score_centering_top_k=score_centering_top_k,
+        )
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         try:

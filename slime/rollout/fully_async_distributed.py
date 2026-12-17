@@ -17,6 +17,7 @@ from slime.data.transport import (
     DiskPayloadRef,
     RolloutGroupRef,
     discard_rollout_group,
+    load_rollout_samples,
     pack_rollout_payload,
     publish_rollout_async,
     unpack_rollout_payload,
@@ -33,9 +34,16 @@ from slime.rollout.base_types import (
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.rollout.retry import ResamplingBudget
 from slime.rollout.sample_hooks import rollout_context
+from slime.rollout.staleness import (
+    StalenessBudget,
+    check_restored_version,
+    generation_guard,
+    return_stale_group,
+)
 from slime.utils.async_utils import get_async_loop
 from slime.utils.http_utils import get_rollout_num_engines, init_http_client
 from slime.utils.misc import load_function
+from slime.utils.staleness import check_version_floor, published_version, staleness_enabled
 from slime.utils.types import Sample
 
 
@@ -46,9 +54,16 @@ class RolloutScheduler:
     completed prefetch, so slow training applies backpressure to local pools.
     """
 
-    def __init__(self, args, workers, capacities, *, controller=None):
+    def __init__(self, args, workers, capacities, *, controller=None, data_source=None):
         self.args = args
         self.controller = controller
+        self.data_source = data_source
+        self.version = published_version(args) if staleness_enabled(args) else None
+        self.dynamic_filter = (
+            load_function(args.dynamic_sampling_filter_path)
+            if self.version is not None and getattr(args, "dynamic_sampling_filter_path", None)
+            else None
+        )
         self.workers = workers
         self.capacities = capacities
         self.capacity = sum(capacities)
@@ -170,7 +185,46 @@ class RolloutScheduler:
                 self.running_workers.clear()
                 self.condition.notify_all()
 
+    def publish_weight_version(self, version):
+        # Admission is paused by the learner. An in-flight slot may survive
+        # many starts, so a start() argument alone would miss these updates.
+        self.version = check_version_floor(version, self.version)
+        self.args.rollout_weight_version = self.version
+        refs = [
+            (i, worker.publish_weight_version.remote(version))
+            for i, worker in enumerate(self.workers) if self.capacities[i]
+        ]
+        for i, ref in refs:
+            try:
+                ray.get(ref)
+            except RayActorError as error:
+                with self.condition:
+                    self._retire_worker(i, error)
+
+    def _admit(self, group, verdict, stale):
+        if group is None:
+            if isinstance(verdict, dict):  # Pre-generation rejection or early abort.
+                stale.reject(verdict)
+                return None
+            return group, verdict  # Interrupted generation, already rebuffered.
+
+        samples = load_rollout_samples([group])[0] if isinstance(group, RolloutGroupRef) else group
+        if stale.stale(samples):
+            stale.reject(return_stale_group(self.args, self.data_source, samples))
+            return None
+        # Workers prefetch across updates. Run the user hook only after
+        # checking the actual consumption version, including recovered receipts.
+        verdict = call_dynamic_filter(self.dynamic_filter, self.args, samples)
+        if not verdict.keep:
+            discard_rollout_group(samples, self.args, verdict.reason or "dynamic_filter", controller=self.controller)
+            return None, verdict
+        stale.accept(samples)
+        # Hooks can mutate any field. Persist those edits in the selected
+        # batch while keeping the original worker commit immutable.
+        return (samples if self.dynamic_filter else group), verdict
+
     def generate(self, rollout_id, *, prefetch):
+        stale = StalenessBudget(self.args, rollout_id) if staleness_enabled(self.args) else None
         budget = ResamplingBudget(self.args, rollout_id)
         groups = []
         dropped_count = 0
@@ -198,6 +252,26 @@ class RolloutScheduler:
                     self.condition.wait()
                     continue
                 group, verdict = self.ready.popleft()
+                if stale:
+                    if isinstance(group, RolloutGroupRef) and group.receipt:
+                        self.collecting.add(group.receipt.position)
+                    # Let the collector continue servicing worker RPCs while
+                    # reading a receipt or running arbitrary user code.
+                    self.condition.release()
+                    try:
+                        admitted = self._admit(group, verdict, stale)
+                    except Exception:
+                        with self.condition:
+                            self.demand = 0
+                            self.paused = True
+                            self.condition.notify_all()
+                        raise
+                    finally:
+                        self.condition.acquire()
+                    if admitted is None:
+                        self.condition.notify_all()
+                        continue
+                    group, verdict = admitted
                 metric_gatherer.on_group_completed(verdict)
                 # Fully async continuously replaces rejected groups. The
                 # finite-batch keep_when_insufficient fallback does not apply.
@@ -224,6 +298,8 @@ class RolloutScheduler:
         metrics["rollout/dynamic_filter/dropped_groups"] = dropped_count
         metrics["rollout/dynamic_filter/dropped_ratio"] = dropped_count / (len(groups) + dropped_count)
         metrics.update(metric_gatherer.collect())
+        if stale:
+            metrics.update(stale.metrics(len(groups) + dropped_count))
         # Publish a manifest of group references outside the scheduler lock.
         return finalize_rollout_groups(self.args, rollout_id, groups, metrics, controller=self.controller)
 
@@ -255,12 +331,16 @@ class RolloutScheduler:
         with self.condition:
             if self.controls or self.pending or self.running_workers or not self.paused:
                 raise RuntimeError("Pause scheduling before saving rollout state")
-            return {"ready": list(self.ready)}
+            state = {"ready": list(self.ready)}
+            if self.version is not None:
+                state["weight_version"] = self.version
+            return state
 
     def load_state_dict(self, state):
         with self.condition:
             if self.thread is not None:
                 raise RuntimeError("Restore rollout state before starting generation")
+            check_restored_version(state, self.args)
             self.ready = deque(state["ready"])
 
     def close(self):
@@ -288,8 +368,9 @@ class _GenerationActor:
         init_http_client(self.args, concurrency=concurrency)
         self.state = GenerateState(self.args, concurrency=concurrency)
         self.data_source = reader_config.open(self.args)
+        self.guard = generation_guard(self.args, self.data_source)
         self.dynamic_filter = (
-            load_function(self.args.dynamic_sampling_filter_path) if self.args.dynamic_sampling_filter_path else None
+            load_function(self.args.dynamic_sampling_filter_path) if not self.guard and self.args.dynamic_sampling_filter_path else None
         )
 
         self.capacity = (concurrency // self.args.n_samples_per_prompt) * getattr(
@@ -301,6 +382,10 @@ class _GenerationActor:
 
     def dataset_size(self):
         return len(self.data_source)
+
+    async def publish_weight_version(self, version):
+        future = asyncio.run_coroutine_threadsafe(self.guard.publish(version), get_async_loop().loop)
+        await asyncio.wrap_future(future)
 
     async def start(self, rollout_id, run_version=None):
         future = asyncio.run_coroutine_threadsafe(self._start(rollout_id, run_version), get_async_loop().loop)
@@ -412,7 +497,15 @@ class _GenerationActor:
         ):
             retry_group = [sample if isinstance(sample, list) else copy.deepcopy(sample) for sample in group]
             with rollout_context(rollout_id):
-                group = await generate_and_rm_group(self.args, group, self.state.sampling_params.copy())
+                def generate():
+                    return generate_and_rm_group(self.args, group, self.state.sampling_params.copy())
+
+                if getattr(self, "guard", None):
+                    group = await self.guard.generate(group, generate)
+                    if isinstance(group, dict):
+                        return None, group
+                else:
+                    group = await generate()
             if should_requeue_interrupted_group(group):
                 # Preserve successful trajectories while restarting only the
                 # interrupted agent sessions from their original inputs.
@@ -425,8 +518,8 @@ class _GenerationActor:
                 raise ValueError("Distributed generation must preserve the source sample index")
             if sample.rollout_id is None:
                 sample.rollout_id = sample.index
-        verdict = call_dynamic_filter(self.dynamic_filter, self.args, group)
-        if not verdict.keep:
+        verdict = None if getattr(self, "guard", None) else call_dynamic_filter(self.dynamic_filter, self.args, group)
+        if verdict is not None and not verdict.keep:
             await asyncio.to_thread(
                 discard_rollout_group,
                 group,
@@ -593,7 +686,7 @@ class DistributedRollout(RolloutScheduler):
             for worker in workers:
                 ray.kill(worker)
             raise
-        super().__init__(args, workers, capacities, controller=data_source.controller)
+        super().__init__(args, workers, capacities, controller=data_source.controller, data_source=data_source)
         self.reader_ids = reader_ids
         self.ready.extend(recovered)
         logging.getLogger(__name__).info(

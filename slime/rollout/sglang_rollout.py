@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -24,7 +25,7 @@ from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import AsyncPacer, run
 from slime.utils.data import Dataset
 from slime.utils.eval_config import EvalDatasetConfig
-from slime.utils.http_utils import get, get_rollout_num_engines, post
+from slime.utils.http_utils import current_generation, get, get_rollout_num_engines, post
 from slime.utils.misc import SingletonMeta, load_function
 from slime.utils.processing_utils import (
     build_processor_kwargs,
@@ -298,6 +299,8 @@ async def generate_and_rm(
 ) -> Sample | list[Sample]:
     # mask previous off-policy generation for partial rollout
     if args.partial_rollout and args.mask_offpolicy_in_partial_rollout and sample.response_length > 0:
+        if current_generation.get() is not None and not hasattr(sample, "_generated_tokens"):
+            sample._generated_tokens = sample.effective_response_length
         sample.loss_mask = [0] * sample.response_length
 
     # For samples with existing response, check if they're complete
@@ -347,10 +350,28 @@ async def generate_and_rm(
             else:
                 generate_call = generate_func(args, sample, sampling_params)
 
-            if getattr(generate_func, "abort_mode", None) == "request":
-                sample = await _run_request_abortable_generate(state, sample, generate_call)
-            else:
-                sample = await _run_server_abort_generate(state, generate_call)
+            tracked = current_generation.get() is not None and custom_func_path is not None
+            if tracked:
+                from slime.rollout.sglang_progress import request_histories
+
+                histories = []
+                binding = request_histories.set(histories)
+            try:
+                if getattr(generate_func, "abort_mode", None) == "request":
+                    sample = await _run_request_abortable_generate(state, sample, generate_call)
+                else:
+                    sample = await _run_server_abort_generate(state, generate_call)
+            finally:
+                if tracked:
+                    request_histories.reset(binding)
+            if tracked and histories:
+                # rollout_environment returns one segment per model request
+                # and only exposes the last version of each response.
+                segments = sample if isinstance(sample, list) else [sample]
+                if len(histories) == len(segments):
+                    for segment, versions in zip(segments, histories, strict=True):
+                        if len(versions) > 1 and list(map(str, segment.weight_versions)) == [versions[-1]]:
+                            segment.weight_versions = versions
     finally:
         state.semaphore.release()
 
@@ -441,6 +462,8 @@ async def generate_and_rm_group(
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["sampling_seed"] = seed
         tasks[idx] = asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
+        if (progress := current_generation.get()) is not None:
+            tasks[idx].add_done_callback(partial(progress.completed, idx))
 
     results = await _gather_tasks(list(tasks.values()))
     group = list(group)

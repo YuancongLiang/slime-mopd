@@ -101,6 +101,14 @@ referenced data pool and compatible worker topology. See the
 [scheduling tutorial](https://github.com/THUDM/slime/blob/main/docs/en/advanced/rollout-scheduling.md)
 and [straw guide](https://github.com/THUDM/slime/blob/main/docs/en/advanced/straw.md).
 
+## Optional staleness limit
+
+Add `--max-rollout-staleness 2` to allow at most two learner publications
+of lag on the oldest generated token in each prompt group. The default
+action cancels stale in-flight groups and regenerates all attempts from
+their original prompts. See [staleness and throughput](../../docs/en/advanced/rollout-scheduling.md#staleness-and-throughput)
+for the rejection budget, metrics and custom generator requirements.
+
 ## Limitations
 
 * No evaluation mode (would conflict with the continuous-running model).

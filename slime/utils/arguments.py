@@ -364,6 +364,30 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--max-rollout-staleness",
+                type=int,
+                default=None,
+                help="Fully async only. Reject a prompt group if its oldest generated token is over K publications old.",
+            )
+            parser.add_argument(
+                "--stale-rollout-action",
+                choices=("requeue", "drop"),
+                default="requeue",
+                help="Regenerate stale groups from their original prompts or discard them.",
+            )
+            parser.add_argument(
+                "--stale-rollout-early-abort",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="Cancel in-flight groups as soon as their observed tokens exceed --max-rollout-staleness.",
+            )
+            parser.add_argument(
+                "--max-stale-rollout-groups",
+                type=int,
+                default=None,
+                help="Per-batch stale rejection limit, independent of service failures. Defaults to max(64, 8 * batch).",
+            )
+            parser.add_argument(
                 "--fully-async-group-prefetch-factor",
                 type=int,
                 default=1,
@@ -2339,6 +2363,16 @@ def slime_validate_args(args):
             args.rollout_function_path = "slime.rollout.fully_async_rollout.generate_rollout_fully_async"
         if args.eval_function_path is None:
             args.eval_function_path = "slime.rollout.sglang_rollout.generate_rollout"
+
+    if getattr(args, "max_rollout_staleness", None) is not None:
+        from slime.utils.staleness import fully_async_metrics_enabled
+
+        if not fully_async_metrics_enabled(args) or args.load_debug_rollout_data:
+            raise ValueError("--max-rollout-staleness requires live fully-async rollout")
+        if args.max_rollout_staleness < 0:
+            raise ValueError("--max-rollout-staleness must be nonnegative")
+    if getattr(args, "max_stale_rollout_groups", None) is not None and args.max_stale_rollout_groups < 0:
+        raise ValueError("--max-stale-rollout-groups must be nonnegative")
 
     if args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path

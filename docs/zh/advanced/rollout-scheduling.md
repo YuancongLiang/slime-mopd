@@ -73,7 +73,30 @@ $$K=\left\lfloor\frac{CE}{G}\right\rfloor$$
 
 ## 样本过期与吞吐
 
-当前 serving 版本为 $v$，组内最早生成 token 使用版本 $u$，则 staleness 为 $v-u$。刚完成的回复也可能因前缀很早生成而已经过期。straw 优先取完整组，再 partial 组，再新 prompt；各阶段内优先较老的 token 权重版本，同版本按 FIFO。排序不会自动丢弃旧样本。
+默认只记录陈旧度。内存队列和 Straw 都可以在 fully async 模式下启用上限。例如，以下配置允许组内最老的生成 token 落后两次权重发布。
+
+```bash
+--rollout-function-path slime.rollout.fully_async_rollout.generate_rollout_fully_async \
+--max-rollout-staleness 2 \
+--max-stale-rollout-groups 128
+```
+
+每次 learner 同步成功后，管理器读取 serving 中可更新模型的实际版本 $v$，入批前再次核对。组年龄等于 $v$ 减去所有候选、所有片段的 `weight_versions` 最小值。单次 SGLang 请求跨版本时也计入每段版本。若当前版本为 11，组内版本为 9、10、11，年龄为 2，上限为 2 时可以入批。若包含版本 8，整组会在动态过滤之前被拒绝。上限为 0 时只接受当前版本的生成结果。
+
+- 默认 `--stale-rollout-action requeue` 从原 prompt 重新生成整组，清除旧生成结果、奖励和路由记录。`--stale-rollout-action drop` 直接丢弃整组。
+- 默认每次发布后检查在途组。一旦观察到超限 token，就取消该组并按上述策略处理。内置 SGLang 路径通过稀疏流式响应获取进度，按请求 ID 取消。自定义生成器可在每轮更新输入样本的 `weight_versions`，或调用 `slime.utils.http_utils.current_generation.get().observe(version, new_token_count)` 报告进度。先确认 `get()` 返回非空。仅在结束时返回版本的生成器只能在版本可见后检查。
+- `--no-stale-rollout-early-abort` 关闭在途取消。已超限的 partial 仍然不能续写。等待首个 token 的空 prompt 可以继续排队。
+- `--max-stale-rollout-groups` 默认为 `max(64, 8 * rollout_batch_size)`，按批次累计，超过时停止补采并报错。陈旧拒绝独立于服务故障和动态过滤预算。
+- 开启上限后，版本必须是非负整数。未知版本、未来版本、serving 实例版本不一致或恢复时版本回退都会报错。Straw 保留发布版本及原始输入引用，恢复的候选仍须重新检查。若训练故障恢复要求原样重放已经提交的训练批次，而该批次已超限，请从联合 checkpoint 恢复并重采。
+
+W&B 的 `rollout/staleness/` 下保留 `mean`、`max` 和 `unknown_count`。启用上限时额外记录以下指标。
+
+| 指标 | 含义 |
+| --- | --- |
+| `accepted_age_0`、`accepted_age_1`、`accepted_age_2`、`accepted_age_3_plus` | 最终入批的 Sample 数，按每个 Sample 自身最老版本分桶。多片段轨迹按片段统计 |
+| `rejected_groups`、`rejected_ratio` | 陈旧拒绝组数及其占本批已处理组数的比例，包含提前取消和过期续写 |
+| `discarded_tokens` | 已观察到的被丢弃生成 token 数，跳过工具返回等环境内容 |
+| `early_abort_groups`、`estimated_saved_tokens` | 提前取消的组数和这些组内未完成候选的剩余生成预算估计。稀疏进度可能漏掉最后一帧之后的 token，实际续写也可能提前 EOS |
 
 若 producer 每秒稳定产出 $\lambda$ 个被接受的组，训练每秒消费 $\mu$ 个，吞吐上限为 $\min(\lambda,\mu)$。当 $\lambda>\mu$，无限队列约以 $\lambda-\mu$ 的速度增长，需要 backpressure。稳定队列按 Little 定律有 $L=\lambda W_q$，其中 $L$ 是平均排队组数、$W_q$ 是平均队内时间。只有其他环节吃得下，增加 producer 才有用。
 

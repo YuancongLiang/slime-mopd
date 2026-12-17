@@ -28,7 +28,9 @@ Both cumulative and incremental SGLang streams are accepted. The latter is used
 when the server enables incremental streaming output.
 """
 
+import asyncio
 import json
+import uuid
 import logging
 from argparse import Namespace
 from typing import Any
@@ -110,6 +112,12 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     base_routed_experts = sample.rollout_routed_experts
     base_loss_mask = list(sample.loss_mask) if sample.loss_mask is not None else None
 
+    progress = http_utils.current_generation.get()
+    if progress is not None:
+        payload["rid"] = uuid.uuid4().hex
+        base_versions = list(sample.weight_versions)
+        base_generated = getattr(sample, "_generated_tokens", sample.effective_response_length)
+
     last_meta_info: dict[str, Any] = {}
     stream = SGLangStreamAccumulator(
         output_mode="incremental" if args.sglang_incremental_streaming_output else "cumulative"
@@ -139,6 +147,9 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     update = stream.add(chunk)
                     last_meta_info = update.meta_info
 
+                    if progress is not None and update.replace_call_state:
+                        sample.weight_versions = list(base_versions)
+                        sample._generated_tokens = base_generated
                     if update.replace_call_state:
                         sample.tokens = list(base_tokens)
                         sample.response = base_response
@@ -159,11 +170,19 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                         update_terminal_info=bool(last_meta_info.get("finish_reason")),
                     )
 
+                    if progress is not None:
+                        progress.check()
                     if state.aborted:
                         break
 
             if last_meta_info.get("finish_reason"):
                 span.update(build_sglang_meta_trace_attrs(last_meta_info))
+    except asyncio.CancelledError:
+        if progress is not None:
+            from slime.agent.adapters.common import _abort_sglang_request
+
+            await _abort_sglang_request(url.removesuffix("/generate"), payload["rid"], logger)
+        raise
     finally:
         sample.response = base_response + stream.response_text(
             lambda token_ids: state.tokenizer.decode(
