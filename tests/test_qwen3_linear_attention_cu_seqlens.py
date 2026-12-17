@@ -236,6 +236,9 @@ def test_cp_wrapper_preserves_packed_outputs_and_gradients(monkeypatch, cp_size,
     expected = torch.cat([(seq * weight).tanh().cumsum(0) for seq in baseline.split(lengths)], dim=0)
     gathered = tuple(full[local_indices(rank)] for rank in range(cp_size))
     monkeypatch.setattr(module.mpu, "get_context_parallel_world_size", lambda: cp_size)
+    # Other tests may have imported real MCore before these single-process simulations.
+    monkeypatch.setattr(module.mpu, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(module.mpu, "get_tensor_model_parallel_group", lambda: None)
     monkeypatch.setattr(module.dist_nn, "all_gather", lambda value, group: gathered)
 
     def sp_gather(value, *, tensor_parallel_output_grad, group):

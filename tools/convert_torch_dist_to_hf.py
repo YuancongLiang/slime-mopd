@@ -221,7 +221,14 @@ if __name__ == "__main__":
     state_dict = {}
     print(f"loading model from {args.input_dir}")
     t = time.time()
-    megatron_args = torch.load(os.path.join(args.input_dir, "common.pt"), weights_only=False)["args"]
+    common = os.path.join(args.input_dir, "common.pt")
+    if os.path.isfile(common):
+        megatron_args = torch.load(common, weights_only=False)["args"]
+    else:
+        # Recent MCore stores common_state alongside the model shards.
+        from megatron.core.dist_checkpointing.serialization import load_common_state_dict
+
+        megatron_args = load_common_state_dict(args.input_dir)["args"]
     dist_cp.state_dict_loader._load_state_dict(
         state_dict,
         storage_reader=WrappedStorageReader(args.input_dir),

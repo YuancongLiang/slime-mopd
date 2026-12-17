@@ -425,6 +425,7 @@ def test_loader_scope_stays_explicit():
         "glm_moe_dsa",
         "kimi_k2",
         "llama",
+        "lunoe",
         "mimo",
         "minimax_m2",
         "nemotron_h",

@@ -102,6 +102,14 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             ray.get(rollout_manager.onload_weights.remote())
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         actor_model.update_weights()
+        if getattr(args, "check_final_weight_update_equal", False) and rollout_id + 1 == args.num_rollout:
+            # Admission stays paused until the trained weights are fully restored.
+            # The startup snapshot only covers the original HF checkpoint.
+            ray.get(rollout_manager.check_weights.remote(action="snapshot"))
+            ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
+            actor_model.update_weights()
+            ray.get(rollout_manager.check_weights.remote(action="compare"))
+            logging.getLogger(__name__).info("Final actor weight equality check passed after rollout %s", rollout_id)
         # Final evaluation uses the synchronized engines directly. Keep training
         # producers paused when no later rollout will consume their new work.
         if rollout_id + 1 < args.num_rollout:

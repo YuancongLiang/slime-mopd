@@ -6,6 +6,7 @@ import math
 import pickle
 import sys
 import types
+from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 
@@ -29,6 +30,7 @@ def test_optimizer_step_returns_scalar_norm_and_skips_invalid_gradients(norm_typ
     norm = value if norm_type == "float" else torch.tensor([value] if norm_type == "vector_tensor" else value)
     args = types.SimpleNamespace(
         custom_megatron_before_train_step_hook_path=None,
+        loss_type="policy_loss",
         check_for_nan_in_loss_and_grad=False,
         ci_test=False,
         enable_mtp_training=False,
@@ -51,6 +53,9 @@ def test_optimizer_step_returns_scalar_norm_and_skips_invalid_gradients(norm_typ
         "torch": torch,
         "math": math,
         "get_forward_backward_func": lambda: lambda **kwargs: [],
+        "get_model_config": lambda model: None,
+        "backward_timing": nullcontext,
+        "opd_collector": types.SimpleNamespace(time=lambda *a, **kw: nullcontext(), add=lambda *a: None),
         "_wrap_forward_step_with_microbatch_pbar": lambda forward, progress: forward,
         "mpu": types.SimpleNamespace(
             is_pipeline_last_stage=lambda **kwargs: True,

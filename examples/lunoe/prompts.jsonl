@@ -1,0 +1,6 @@
+{"prompt":[{"role":"user","content":"计算 17+25。请用一句话回答。"}],"label":"42"}
+{"prompt":[{"role":"user","content":"Compute 7 times 8. Give a concise answer."}],"label":"56"}
+{"prompt":[{"role":"user","content":"六个盒子，每盒九支笔，一共多少支？请用数字回答。"}],"label":"54"}
+{"prompt":[{"role":"user","content":"How many seconds are in three minutes? Answer with a number."}],"label":"180"}
+{"prompt":[{"role":"user","content":"一周有多少小时？答案写成阿拉伯数字。"}],"label":"168"}
+{"prompt":[{"role":"user","content":"What is the square of 13? Use digits."}],"label":"169"}
