@@ -73,9 +73,13 @@ class Worker:
         async with self.endpoints[endpoint], self.global_limit:
             return await asyncio.to_thread(self.http.request, endpoint, *args, **kwargs)
 
-    def release(self, key):
+    async def release(self, key):
         # The wire protocol exposes one DELETE per id. Coalesce completions
         # over a short interval, then drain the batch with bounded fan-out.
+        # Skipped and superseded requests also enqueue DELETEs, even when
+        # their selected rows occupy zero bytes in the shared-memory window.
+        while key not in self.deletes and len(self.deletes) >= 64:
+            await asyncio.wait(list(self.deletes.values()), return_when=asyncio.FIRST_COMPLETED)
         if key in self.deletes:
             return
         loop = asyncio.get_running_loop()
@@ -117,14 +121,12 @@ class Worker:
         if selection.stale is not None:
             # The submitted rows do not cover the final mask. Free the old
             # cache entry and request exactly the rows used for training.
-            self.release((endpoint, "/result/" + selection.stale))
+            await self.release((endpoint, "/result/" + selection.stale))
         if not selection.needed:
             # Nothing to read. Still free a submitted entry, but skip the GET.
             if selection.returned:
-                self.release(release)
+                await self.release(release)
             return {"hidden_skipped_samples": 1}, {}, time.monotonic()
-        if len(self.deletes) >= 64:
-            await asyncio.wait(list(self.deletes.values()), return_when=asyncio.FIRST_COMPLETED)
         if release in self.deletes:
             await asyncio.shield(self.deletes[release])
         started = time.monotonic()
@@ -161,7 +163,7 @@ class Worker:
             polls += 1
             status, result = await self.request(endpoint, path, reader=read)
             if status == 200:
-                self.release(release)
+                await self.release(release)
                 return result
             if status == 404:
                 resubmits += 1

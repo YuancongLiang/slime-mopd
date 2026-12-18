@@ -163,4 +163,11 @@ def ep_targets(args, model, data):
     with ExitStack() as stack:
         if mpu.get_expert_model_parallel_world_size() > 1:
             _track_load(module, data, stack)
+            # A local target failure already reaches TP or head peers. When
+            # more ranks enter MoE collectives, propagate it before the
+            # backbone. PP=CP=1 and dp_schedule aligns microbatches globally.
+            local_size = hp.size if hp is not None else mpu.get_tensor_model_parallel_world_size()
+            if dist.get_world_size() > local_size:
+                runtime.ep_target_control = get_gloo_group()
+                stack.callback(delattr, runtime, "ep_target_control")
         yield

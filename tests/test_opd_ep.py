@@ -320,6 +320,15 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
         assert record["ep_load"]["input"] == lengths
         assert len(record["ep_load"]["routed"]) == 2
         assert min(record["ep_load"]["routed"]) > 0
+        if world > max(tp, hp):
+            # A failure on one TP leader must not leave another DP rank
+            # entering the expert all-to-all with an incomplete peer set.
+            with ep_targets(args, student, data):
+                broken = {**batch, "opd_targets": None} if rank == 0 else batch
+                with pytest.raises(RuntimeError, match="EP target loading failed"):
+                    with distillation_head(args, student, broken):
+                        pytest.fail("unexpected MoE forward")
+            assert not hasattr(runtime, "ep_target_control")
         # A stale target or a mismatched checkpoint on only one peer must
         # fail collectively, before launching any shard broadcasts.
         if hp == world:

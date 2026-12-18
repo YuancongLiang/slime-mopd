@@ -417,3 +417,30 @@ def test_sync_hidden_with_selected_rows(teacher):
     service.headers["X-OPD-Rows"] = "3"
     with pytest.raises(ValueError, match="row count"):
         runtime.hidden(targets[0], tokens[0], 4, mask=bytes([0, 1, 1, 0]))
+
+
+def test_delete_backpressure_includes_zero_byte_requests():
+    from slime.opd.hidden_worker import Worker
+
+    async def exercise():
+        worker = Worker(None, None, concurrency=1, timeout=1)
+        unblock = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            await unblock.wait()
+            return 204, None
+
+        worker.request = delayed
+        for i in range(64):
+            await worker.release(("endpoint", str(i)))
+        await worker.release(("endpoint", "0"))  # Coalesced even when the queue is full.
+        waiting = asyncio.create_task(worker.release(("endpoint", "64")))
+        await asyncio.sleep(0)
+        assert not waiting.done() and len(worker.deletes) == 64
+        unblock.set()
+        await asyncio.wait_for(waiting, 2)
+        worker.flush()
+        await asyncio.gather(*worker.tasks)
+        assert not worker.deletes and not worker.delete_failures
+
+    asyncio.run(exercise())

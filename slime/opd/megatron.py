@@ -228,6 +228,26 @@ def _cat(parts):
 
 
 def _load_targets(runtime, batch, weight, group, rank):
+    control = getattr(runtime, "ep_target_control", None)
+    if control is None:
+        return _load_local_targets(runtime, batch, weight, group, rank)
+    error = None
+    try:
+        groups = _load_local_targets(runtime, batch, weight, group, rank)
+    except Exception as exc:
+        error = repr(exc)
+    # A TP-local abort alone would leave other DP ranks waiting for MoE's
+    # all-to-all. Only exchange strings on failure. Keep the flag on CPU.
+    failed = torch.tensor([int(error is not None)], device="cpu", dtype=torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=control)
+    if failed.item():
+        errors = [None] * dist.get_world_size(control)
+        dist.all_gather_object(errors, error, group=control)
+        raise RuntimeError(f"EP target loading failed before MoE forward: {errors}")
+    return groups
+
+
+def _load_local_targets(runtime, batch, weight, group, rank):
     """Consume teacher-major rows with a single TP broadcast, even for mixed widths."""
     from megatron.core import mpu
 
