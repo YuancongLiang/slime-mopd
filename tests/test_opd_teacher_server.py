@@ -11,7 +11,7 @@ import httpx
 import pytest
 import torch
 
-from slime.opd.protocol import read_tensor_response, request_id
+from slime.opd.protocol import ROW_SELECTION, read_tensor_response, request_id
 
 NUM_GPUS = 2
 
@@ -191,9 +191,13 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp, ep):
             assert info.json()["expert_parallel_size"] == ep
             assert info.json()["data_parallel_size"] == dp
 
-            def submit(tokens, n):
-                key = request_id("teacher", "v1", tokens, n)
+            assert ROW_SELECTION in info.json()["features"]
+
+            def submit(tokens, n, rows=None):
+                key = request_id("teacher", "v1", tokens, n, rows)
                 payload = dict(teacher_id="teacher", version="v1", request_id=key, tokens=tokens, response_length=n)
+                if rows is not None:
+                    payload["rows"] = rows
                 assert client.post(url + "/submit", json=payload).status_code == 202
                 return key, tokens, n
 
@@ -204,6 +208,7 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp, ep):
                         pytest.fail("Teacher prefill failed:\n" + log_path.read_text()[-16000:])
                     with client.stream("GET", url + "/result/" + key) as result:
                         if result.status_code == 200:
+                            n = int(result.headers["X-OPD-Rows"])
                             return read_tensor_response(result, "hidden", (n, 64), 65536)
                         assert result.status_code == 202
                     time.sleep(0.1)
@@ -219,6 +224,10 @@ def test_megatron_teacher_server_from_hf_checkpoint(tmp_path, tp, ep):
                 results.append(fetch(*requests[-1]))
                 counters = client.get(url + "/loads").json()["counters"]
                 assert (counters["active_lanes"], counters["total_lanes"]) == (3, 4)
+            # Row selection returns only the requested prediction rows, in order.
+            selected = fetch(*submit([4, 5, 6, 7, 8], 3, [[0, 1], [2, 3]]))
+            torch.testing.assert_close(selected.float(), results[0][[0, 2]].float(), atol=0.008, rtol=0.03)
+            assert client.get(url + "/loads").json()["counters"]["returned_rows"] >= 2
             with client.stream("GET", url + "/head", params={"start": 0, "count": 128}) as result:
                 head = read_tensor_response(result, "head", (128, 64), 65536)
             with client.stream("GET", url + "/head", params={"start": 64, "count": 64}) as result:

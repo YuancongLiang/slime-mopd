@@ -23,10 +23,10 @@ def _check_packed_targets(rank, group, weight):
         assert reserved_bytes == (0 if target["teacher_id"] == "a" else weight.shape[0] * widths["a"] * 2)
         return weight.new_empty(weight.shape[0], widths[target["teacher_id"]])
 
-    def hidden(target, tokens, length):
+    def hidden(target, tokens, length, *, mask):
         assert rank == 0
         values = torch.arange(tokens[0], tokens[0] + length, dtype=torch.bfloat16)
-        return values[:, None].expand(-1, widths[target["teacher_id"]])
+        return values[torch.tensor(list(mask), dtype=torch.bool)][:, None].expand(-1, widths[target["teacher_id"]])
 
     runtime = Namespace(
         head=head, hidden=hidden, cfg={"head_cache_bytes": 1 << 20, "teachers": {"a": {}, "b": {}}},
@@ -190,7 +190,10 @@ def test_mixed_teachers_and_scheduled_rollout_weights(monkeypatch):
         identity={"vocab_size": 119},
         heads=heads,
         head=lambda target, w, rank, **kw: heads[target["teacher_id"]],
-        hidden=lambda target, tokens, length: teacher[tokens[0]][:length],
+        # Targets.hidden returns only the rows selected by the final mask.
+        hidden=lambda target, tokens, length, mask=None: teacher[tokens[0]][:length][
+            torch.tensor(list(mask), dtype=torch.bool) if mask is not None else slice(None)
+        ],
         workspace=Workspace(),
     )
     model = Namespace(output_layer=layer, share_embeddings_and_output_weights=False, _opd_targets=runtime)

@@ -73,7 +73,10 @@ def _check(hp, tp, device, dtype, tied, case):
         teacher_hashes={(k, "1"): k * 64 for k in teachers},
         head_parallel=hp,
         head=head,
-        hidden=lambda t, tokens, n: hidden[t["request_id"]],
+        # Targets.hidden returns only the rows selected by the final mask.
+        hidden=lambda t, tokens, n, mask=None: hidden[t["request_id"]][
+            torch.tensor(list(mask), dtype=torch.bool) if mask is not None else slice(None)
+        ],
     )
     groups = _load_targets(runtime, batch, weight, tp, 0)
     assert [head.shape[1] for _, _, head, _ in groups] == [48, 64]

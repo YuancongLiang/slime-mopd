@@ -89,9 +89,26 @@ opd:
 
 独立进程负责 HTTP、重试和解析。每个进程对同一个 endpoint 默认最多发出 4 个并发请求，总并发上限 16，滑动窗口最多 32 条样本。404 触发带 `learner_request` 的重提，轮询间隔从 5 ms 指数退避至 200 ms。读完并通过校验的请求由后台分批释放，沿用逐 ID 的 DELETE 接口。
 
-每个 TP 组长按需注册最多 512 MiB 的共享主机内存，跨 rollout 复用。只保存掩码非零的监督行，网络仍传输完整响应。预算可以小于一个微批，至少要容纳最大的单条监督数据，即 `2 × 有效行数 × 对应教师宽度` 字节。HTTP 临时缓冲、请求元数据和冻结 head 另计。侧流提前拷贝至多一个微批，计算流按事件接收，DMA 完成后才复用主机区间。checkpoint 保留训练进度和教师身份，恢复时按当前排程重建预取队列。
+每个 TP 组长按需注册最多 512 MiB 的共享主机内存，跨 rollout 复用。只保存掩码非零的监督行。教师支持行选择时网络也只传这些行，见下一节。预算可以小于一个微批，至少要容纳最大的单条监督数据，即 `2 × 有效行数 × 对应教师宽度` 字节。HTTP 临时缓冲、请求元数据和冻结 head 另计。侧流提前拷贝至多一个微批，计算流按事件接收，DMA 完成后才复用主机区间。checkpoint 保留训练进度和教师身份，恢复时按当前排程重建预取队列。
 
 排查等待时先看 `perf/opd_target_wait_s`，它记录消费端等待结果的时间。并行下载的 `perf/opd_hidden_download_s` 可相互重叠。用 `perf/opd_hidden_prefetch_queue_depth_max`、`perf/opd_hidden_prefetch_inflight_bytes_max` 和 `perf/opd_hidden_prefetch_pinned_bytes_max` 检查窗口大小。`perf/opd_hidden_prefetch_lead_s_mean` 衡量数据在主机就绪到消费的提前量，`perf/opd_hidden_prefetch_fallbacks` 记录缺少 CPU 输入的回退次数。
+
+## 教师只回传监督行
+
+```yaml
+opd:
+  row_selection: auto  # auto | required | "off"
+```
+
+使用独立 Agentic 监督钩子时，先将所有生成和训练节点的 `milu-rollout-environment` 升至 0.4.2 或更新版本。0.4.1 仍使用旧摘要，启用行选择会报 `hidden_target_token_mismatch`，升级前可用 `row_selection: 'off'`。
+
+rollout 提交时附带 `rows`，即 `loss_mask=1` 的 response 行，编码为升序、不相邻的半开区间，例如 `[[0, 120], [180, 300]]`。`rows` 计入 `request_id`，教师只为这些行做 D2H、序列化和传输，缓存预算也按这些行计算。prefill 仍覆盖完整上下文。整条被屏蔽的样本不提交。
+
+教师在 `GET /info` 的 `features` 中声明 `row_selection`。`auto` 遇到旧教师时回退为完整响应，并记录 `perf/opd_teacher_row_selection_fallback_mean`；`required` 遇到旧教师直接报错；`off` 不发送 `rows`。不带 `rows` 的请求沿用原 `request_id` 和行为，新教师兼容旧 learner。该选项只影响传输，不参与采样指纹，可在恢复时修改。
+
+learner 按最终的训练掩码取数。rollout 后处理只去掉了部分行时，从返回行中再筛一次；若新增了未提交的行，释放旧 ID，按最终掩码重新提交，记录 `perf/opd_hidden_selection_resubmits`。结果响应带 `X-OPD-Rows`，与请求行数不符时报错。
+
+`perf/opd_teacher_selected_rows_mean` 与 `perf/opd_teacher_response_rows_mean` 之比为提交的选中比例。`perf/opd_teacher_skipped_mean` 为整条跳过的比例。learner 端用 `perf/opd_hidden_returned_rows` 和 `perf/opd_hidden_needed_rows` 核对实际下载行数，`perf/opd_hidden_skipped_samples` 计不发 GET 的样本，教师 `/loads` 的 `counters.returned_rows` 计已序列化的行数。
 
 ## 启动训练
 
@@ -170,7 +187,8 @@ bash examples/on_policy_distillation/run-opd-replay.sh full --use-rollout-routin
 ```bash
 python -m pytest tests/test_routing_agreement.py tests/test_opd_routing.py tests/test_opd_ep.py
 python -m pytest tests/test_full_vocab_opd.py tests/test_opd_runtime.py tests/test_opd_tp.py \
-  tests/test_opd_megatron_integration.py tests/test_opd_training_step.py tests/test_opd_teacher_server.py
+  tests/test_opd_megatron_integration.py tests/test_opd_training_step.py tests/test_opd_teacher_server.py \
+  tests/test_opd_row_selection.py tests/test_opd_prefetch.py
 python -m slime.opd.benchmark --compare-backward --rows 1024 --chunk-tokens 512 --rounds 7
 torchrun --standalone --nproc-per-node=4 -m slime.opd.benchmark --compare-backward --rows 1024 --chunk-tokens 512 --rounds 7
 ```

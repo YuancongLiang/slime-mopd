@@ -430,13 +430,18 @@ def test_interactive_full_vocab_update(monkeypatch, state):
 
     async def submit(request):
         payload = await request.json()
+        assert payload["rows"] == [[0, 2]]
         submissions.append(payload["request_id"])
         ids = torch.tensor(payload["tokens"][:-1], device=device)
         hidden[payload["request_id"]] = frozen[ids][-payload["response_length"] :]
         return web.json_response({"request_id": payload["request_id"]})
 
+    async def info(request):
+        return web.json_response({"features": ["row_selection"]})
+
     async def collect():
         app = web.Application()
+        app.router.add_get("/info", info)
         app.router.add_post("/submit", submit)
         runner = web.AppRunner(app)
         await runner.setup()

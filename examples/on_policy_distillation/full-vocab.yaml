@@ -15,6 +15,7 @@ opd:
   hidden_prefetch: true
   hidden_prefetch_bytes: 536870912  # Maximum registered host memory per TP leader.
   hidden_prefetch_per_endpoint: 4
+  row_selection: auto  # auto | required | "off". Teachers return only loss_mask=1 prediction rows.
   # MoE learners with EP > 1. See docs/zh/advanced/mopd-ep.md.
   ep_share_heads: true
   ep_align_microbatches: false

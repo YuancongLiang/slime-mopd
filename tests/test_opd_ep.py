@@ -299,7 +299,14 @@ def _ep_worker(rank, rendezvous, world, replay, ep=None, hp=1, tied=False):
             # The explicit routes cover all four experts over both batches.
             assert active_ranks.all()
         assert seen.count("/head") == int(dp_rank < hp)
-        assert len([x for x in seen if x.startswith("/result/")]) == (4 if tp_rank == 0 else 0)
+        # Each supervised sample is read once via prefetch and once synchronously.
+        # Fully masked samples must never be fetched on either path.
+        expected_gets = [
+            "/result/" + target["request_id"]
+            for target, (_, mask) in zip(data["opd_targets"], data["_opd_cpu_inputs"], strict=True)
+            if tp_rank == 0 and mask.any()
+        ]
+        assert sorted(x for x in seen if x.startswith("/result/")) == sorted(expected_gets * 2)
         assert not hasattr(runtime, "prefetch") and not hasattr(runtime, "transport")
         record = get_collector().snapshot()
         assert record["counters"].get("head_dp_received_bytes", 0) == int(dp_rank >= hp) * teacher.nbytes // (tp * hp)

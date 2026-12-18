@@ -12,7 +12,7 @@ from array import array
 from multiprocessing.connection import Connection
 from urllib.parse import urlsplit
 
-from .protocol import download_metrics, read_bf16, request_id
+from .protocol import download_metrics, read_bf16, resolve_selection
 
 
 class HTTP:
@@ -108,12 +108,21 @@ class Worker:
     async def fetch(self, target, tokens, mask, width, head_hash, offset):
         length = len(mask)
         tokens = array("q", tokens).tolist()
-        key = target["request_id"]
-        if key != request_id(target["teacher_id"], target["version"], tokens, length):
-            raise ValueError("Teacher target does not match this token trajectory")
-        endpoint = target["endpoint"]
+        selection = resolve_selection(target, tokens, length, mask)
+        request = selection.request
+        key = request["request_id"]
+        endpoint = request["endpoint"]
         path = "/result/" + key
         release = (endpoint, path)
+        if selection.stale is not None:
+            # The submitted rows do not cover the final mask. Free the old
+            # cache entry and request exactly the rows used for training.
+            self.release((endpoint, "/result/" + selection.stale))
+        if not selection.needed:
+            # Nothing to read. Still free a submitted entry, but skip the GET.
+            if selection.returned:
+                self.release(release)
+            return {"hidden_skipped_samples": 1}, {}, time.monotonic()
         if len(self.deletes) >= 64:
             await asyncio.wait(list(self.deletes.values()), return_when=asyncio.FIRST_COMPLETED)
         if release in self.deletes:
@@ -129,17 +138,17 @@ class Worker:
                 raise ValueError("Teacher result request_id mismatch")
             before = time.monotonic()
             counters, observations = download_metrics(
-                response.headers, target["teacher_id"], before - started, polls, len(tokens), length
+                response.headers, target["teacher_id"], before - started, polls, len(tokens), length, selection
             )
-            with memoryview(self.region)[offset : offset + mask.count(1) * width * 2] as dest:
+            with memoryview(self.region)[offset : offset + selection.needed * width * 2] as dest:
                 read_bf16(
                     response.readinto,
                     response.getheader("Content-Length"),
                     "hidden",
-                    (length, width),
-                    length * width * 2 + 65536,
+                    (selection.returned, width),
+                    selection.returned * width * 2 + 65536,
                     dest,
-                    mask,
+                    selection.read,
                 )
             now = time.monotonic()
             counters.update(
@@ -160,7 +169,7 @@ class Worker:
                     endpoint,
                     "/submit",
                     "POST",
-                    target | {"tokens": tokens, "response_length": length, "learner_request": True},
+                    request | {"tokens": tokens, "response_length": length, "learner_request": True},
                 )
                 if status in (200, 202):
                     if json.loads(body).get("request_id") != key:

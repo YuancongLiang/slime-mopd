@@ -9,7 +9,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 
-from .protocol import request_id
+from .protocol import ROW_SELECTION, request_id, validate_rows
 
 
 class CapacityError(Exception):
@@ -75,10 +75,17 @@ class TargetStore:
             raise ValueError("Invalid token id")
         if type(length) is not int or not 0 < length < len(tokens):
             raise ValueError("Response must have a nonempty prefix and at least one token")
-        key = request_id(info["teacher_id"], info["version"], tokens, length)
+        rows = payload.get("rows")
+        count = length
+        if rows is not None:
+            count = validate_rows(rows, length)
+            if not count:
+                raise ValueError("Empty row selection; the client must not submit it")
+        key = request_id(info["teacher_id"], info["version"], tokens, length, rows)
         if payload.get("request_id") != key:
             raise ValueError("Request digest mismatch")
-        required = length * info["hidden_size"] * 2 + len(tokens) * 40 + 65536
+        # Only selected prediction rows are stored and returned.
+        required = count * info["hidden_size"] * 2 + len(tokens) * 40 + 65536
         if required > self.max_bytes:
             raise ValueError("A single target exceeds the server byte budget")
         with self.lock:
@@ -94,9 +101,10 @@ class TargetStore:
             if len(self.entries) >= self.max_requests or self.reserved + required > self.max_bytes:
                 self.counters["capacity_rejections"] += 1
                 raise CapacityError("Teacher queue/cache is full; defer target until learner consumption")
-            canonical = {"tokens": tokens, "response_length": length}
+            canonical = {"tokens": tokens, "response_length": length, "rows": rows}
             self.entries[key] = {
                 "payload": canonical,
+                "rows": count,
                 "demand": demand,
                 "state": "queued",
                 "bytes": required,
@@ -166,6 +174,7 @@ class TargetStore:
             if not error:
                 self.counters["input_tokens"] += len(entry["payload"]["tokens"])
                 self.counters["response_tokens"] += entry["payload"]["response_length"]
+                self.counters["returned_rows"] += entry["rows"]
                 self.counters["result_bytes"] += len(result)
             entry.update(state="error" if error else "ready", result=result, error=error, created=time.monotonic())
             # The request token list is no longer needed once its digest identifies the result.
@@ -237,7 +246,11 @@ def build_app(store, head):
         return web.Response(
             body=entry["result"],
             content_type="application/octet-stream",
-            headers={"X-OPD-Head": store.info["head_hash"]}
+            headers={
+                "X-OPD-Head": store.info["head_hash"],
+                "X-OPD-Request-Id": request.match_info["key"],
+                "X-OPD-Rows": str(entry["rows"]),
+            }
             | {f"X-OPD-{name.replace('_', '-')}": str(value) for name, value in entry["metrics"].items()},
         )
 
@@ -273,22 +286,39 @@ def build_app(store, head):
     return app
 
 
-def _prediction_rows(hidden, totals, lengths):
-    """Select the prediction positions in each independent packed sequence."""
+def _job_rows(job):
+    """Rows returned for one request: the selection, or the whole response."""
+    rows = job.get("rows")
+    return job["response_length"] if rows is None else sum(end - start for start, end in rows)
+
+
+def _prediction_rows(hidden, totals, lengths, selections=None):
+    """Select the (optionally masked) prediction positions in each packed sequence."""
     import torch
 
     offset, pieces = 0, []
-    for total, length in zip(totals, lengths, strict=True):
+    for i, (total, length) in enumerate(zip(totals, lengths, strict=True)):
         if not 0 < length < total or offset + total > hidden.shape[1]:
             raise ValueError("Invalid hidden server response alignment")
         offset += total
-        pieces.append(hidden[0, offset - length - 1 : offset - 1])
+        base = offset - length - 1
+        rows = None if selections is None else selections[i]
+        if rows is None:
+            pieces.append(hidden[0, base : base + length])
+        else:
+            pieces.extend(hidden[0, base + start : base + end] for start, end in rows)
+    if not pieces:
+        return hidden.new_empty(0, hidden.shape[-1], dtype=torch.bfloat16)
     selected = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
     return selected.to(dtype=torch.bfloat16).contiguous()
 
 
-def _response_hidden(hidden, totals, lengths):
-    return _prediction_rows(hidden, totals, lengths).cpu().split(lengths)
+def _response_hidden(hidden, totals, lengths, selections=None):
+    counts = lengths if selections is None else [
+        length if rows is None else sum(end - start for start, end in rows)
+        for length, rows in zip(lengths, selections, strict=True)
+    ]
+    return _prediction_rows(hidden, totals, lengths, selections).cpu().split(counts)
 
 
 def _gather_lane_rows(rows, batches, group):
@@ -303,7 +333,7 @@ def _gather_lane_rows(rows, batches, group):
         return rows
     rank = dist.get_rank(group)
     if rank == 0:
-        counts = [max(1, sum(job["response_length"] for _, job in lane)) for lane in batches]
+        counts = [max(1, sum(_job_rows(job) for _, job in lane)) for lane in batches]
         packed = rows.new_empty(sum(counts), rows.shape[1])
         parts = packed.split(counts)
         parts[0].copy_(rows)
@@ -316,7 +346,7 @@ def _gather_lane_rows(rows, batches, group):
     for handle in dist.batch_isend_irecv(ops):
         handle.wait()
     # Empty lanes are always a suffix: next_lanes fills zero-load lanes first.
-    return packed[: sum(sum(job["response_length"] for _, job in lane) for lane in batches)] if rank == 0 else None
+    return packed[: sum(sum(_job_rows(job) for _, job in lane) for lane in batches)] if rank == 0 else None
 
 
 def _dispatch(store, args, lane_ranks, control):
@@ -472,6 +502,7 @@ def main():
             "teacher_id": args.opd_server_id,
             "version": args.opd_server_version,
             "head_hash": head_hash,
+            "features": [ROW_SELECTION],
         }
         store = TargetStore(
             info,
@@ -531,12 +562,12 @@ def main():
                 prefill_end.record()
                 copy_started = time.perf_counter()
             if mpu.get_tensor_model_parallel_rank() == 0:
-                rows = _prediction_rows(hidden, totals, lengths)
+                rows = _prediction_rows(hidden, totals, lengths, [payload.get("rows") for _, payload in jobs])
                 packed = _gather_lane_rows(rows, batches, mpu.get_data_parallel_group())
                 del rows
             if args.rank == 0:
                 all_jobs = [job for lane in batches for job in lane]
-                responses = packed.cpu().split([job["response_length"] for _, job in all_jobs])
+                responses = packed.cpu().split([_job_rows(job) for _, job in all_jobs])
                 del packed
                 # Report the latency experienced by each job; prefill is shared.
                 metrics = {

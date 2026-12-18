@@ -567,3 +567,20 @@ def test_mopd_mesh_and_recompute_launcher_options():
     assert args[args.index("--moe-flex-dispatcher-backend") + 1] == "deepep"
     assert args[args.index("--recompute-modules") + 1] == "moe_act"
     assert "--recompute-method" not in args
+
+
+def test_row_selection_is_performance_only(tmp_path):
+    path, config = config_file(tmp_path)
+    original = load_config(path)
+    assert original["row_selection"] == "auto"
+    for mode in ("required", "off"):
+        config["opd"]["row_selection"] = mode
+        path.write_text(yaml.safe_dump(config))
+        assert load_config(path)["sampling_fingerprint"] == original["sampling_fingerprint"]
+    path.write_text(path.read_text().replace("row_selection: 'off'", "row_selection: off"))
+    assert load_config(path)["row_selection"] == "off"
+    assert load_config(path)["sampling_fingerprint"] == original["sampling_fingerprint"]
+    config["opd"]["row_selection"] = True
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="row_selection"):
+        load_config(path)

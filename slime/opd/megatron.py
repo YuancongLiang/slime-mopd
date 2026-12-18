@@ -12,7 +12,7 @@ import torch.distributed as dist
 from slime.observability.opd_metrics import get_collector
 
 from .linear_kl import Workspace, fused_linear_reverse_kl
-from .protocol import download_metrics, model_identity, read_tensor_response, request_id, verify_info
+from .protocol import download_metrics, model_identity, read_tensor_response, resolve_selection, verify_info
 
 
 def unwrap(model):
@@ -148,49 +148,60 @@ class Targets:
         self.heads[key] = head
         return head
 
-    def hidden(self, target, tokens, response_length, *, cancelled=None):
+    def hidden(self, target, tokens, response_length, *, mask=None, cancelled=None):
+        """Return teacher rows for ``mask`` (0/1 bytes), or every submitted row."""
         collector = get_collector()
         info = self.info(target)
-        if target["request_id"] != request_id(target["teacher_id"], target["version"], tokens, response_length):
-            raise ValueError("Teacher target does not match this token trajectory")
+        selection = resolve_selection(target, tokens, response_length, mask)
+        request = selection.request
+        key = request["request_id"]
+        endpoint = request["endpoint"]
+        if selection.stale is not None:
+            self._release(endpoint, selection.stale)
+        if not selection.needed:
+            if selection.returned:
+                self._release(endpoint, key)
+            collector.add("hidden_skipped_samples", 1)
+            return torch.empty(0, info["hidden_size"], dtype=torch.bfloat16)
         deadline = time.monotonic() + self.cfg["timeout_seconds"]
-        endpoint = target["endpoint"]
         started = time.perf_counter()
         polls = 0
         delay = 0.005
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled.is_set():
                 raise RuntimeError("MOPD hidden prefetch cancelled")
-            with self.client.stream("GET", endpoint + "/result/" + target["request_id"]) as response:
+            with self.client.stream("GET", endpoint + "/result/" + key) as response:
                 polls += 1
                 if response.status_code == 200:
                     if response.headers.get("X-OPD-Head") != info["head_hash"]:
                         raise ValueError("Teacher hidden/head version mismatch")
-                    if response.headers.get("X-OPD-Request-Id", target["request_id"]) != target["request_id"]:
+                    if response.headers.get("X-OPD-Request-Id", key) != key:
                         raise ValueError("Teacher result request_id mismatch")
-                    shape = (response_length, info["hidden_size"])
+                    shape = (selection.returned, info["hidden_size"])
                     counters, measurements = download_metrics(
                         response.headers, target["teacher_id"], time.perf_counter() - started, polls, len(tokens),
-                        response_length,
+                        response_length, selection,
                     )
                     with collector.time("hidden_download"):
-                        result = read_tensor_response(response, "hidden", shape, shape[0] * shape[1] * 2 + 65536)
-                    for key, value in counters.items():
-                        collector.add(key, value)
-                    for key, value in measurements.items():
-                        collector.observe(key, value)
-                    self.client.delete(endpoint + "/result/" + target["request_id"]).raise_for_status()
+                        result = read_tensor_response(
+                            response, "hidden", shape, shape[0] * shape[1] * 2 + 65536, selection.read
+                        )
+                    for name, value in counters.items():
+                        collector.add(name, value)
+                    for name, value in measurements.items():
+                        collector.observe(name, value)
+                    self.client.delete(endpoint + "/result/" + key).raise_for_status()
                     collector.observe("target_wait_latency_s", time.perf_counter() - started)
                     return result
                 if response.status_code == 404:
                     collector.add("hidden_resubmits", 1)
                     retry = self.client.post(
                         endpoint + "/submit",
-                        json=target | {"tokens": tokens, "response_length": response_length, "learner_request": True},
+                        json=request | {"tokens": tokens, "response_length": response_length, "learner_request": True},
                     )
                     if retry.status_code != 429:
                         retry.raise_for_status()
-                        if retry.json().get("request_id") != target["request_id"]:
+                        if retry.json().get("request_id") != key:
                             raise ValueError("Teacher submit request_id mismatch")
                     else:
                         collector.add("teacher_capacity_rejections", 1)
@@ -201,6 +212,15 @@ class Targets:
             time.sleep(delay)
             delay = min(0.2, delay * 2)
         raise TimeoutError(f"Timed out waiting for teacher {target['teacher_id']}")
+
+    def _release(self, endpoint, key):
+        # Best effort: a running entry answers 409 and the teacher TTL frees it.
+        try:
+            status = self.client.delete(endpoint + "/result/" + key).status_code
+        except Exception:
+            status = None
+        if status not in (200, 204, 404):
+            get_collector().add("hidden_delete_failures", 1)
 
 
 def _cat(parts):
@@ -274,9 +294,12 @@ def _load_targets(runtime, batch, weight, group, rank):
                 if loader is not None:
                     masks.append(mask)
                 else:
+                    flags = mask.cpu().ne(0).numpy().tobytes()
                     with collector.time("target_wait"):
-                        hidden = runtime.hidden(target, tokens.cpu().tolist(), length)
-                    parts.append(hidden if len(selected) == length else hidden.index_select(0, selected))
+                        hidden = runtime.hidden(target, tokens.cpu().tolist(), length, mask=flags)
+                    if hidden.shape[0] != len(selected):
+                        raise ValueError("Teacher hidden rows differ from the training mask")
+                    parts.append(hidden)
         indices = [_cat(rows) for rows, _ in grouped.values()]
         counts = [len(index) for index in indices]
         row_groups = _cat(indices).to(weight.device, non_blocking=True).split(counts) if indices else []

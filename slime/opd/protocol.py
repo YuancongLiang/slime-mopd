@@ -3,14 +3,108 @@
 import hashlib
 import json
 import math
+from dataclasses import dataclass
 
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def request_id(teacher_id, version, tokens, response_length):
-    return digest([teacher_id, version, tokens, response_length])
+ROW_SELECTION = "row_selection"
+
+
+def request_id(teacher_id, version, tokens, response_length, rows=None):
+    # Legacy full-response targets keep their original digest.
+    value = [teacher_id, version, tokens, response_length]
+    if rows is not None:
+        value.append({"rows": rows})
+    return digest(value)
+
+
+def selection_flags(mask):
+    """Normalize a response loss mask to one 0/1 byte per prediction row."""
+    if isinstance(mask, (bytes, bytearray)):
+        flags = bytes(mask)
+        if flags.count(0) + flags.count(1) != len(flags):
+            raise ValueError("Row selection flags must be 0/1 bytes")
+        return flags
+    return bytes(1 if value else 0 for value in mask)
+
+
+def encode_rows(flags):
+    """Canonical, sorted, non-adjacent half-open runs of selected response rows."""
+    rows, start, size = [], 0, len(flags)
+    while start < size:
+        first = flags.find(b"\x01", start)
+        if first < 0:
+            break
+        end = flags.find(b"\x00", first)
+        if end < 0:
+            end = size
+        rows.append([first, end])
+        start = end
+    return rows
+
+
+def validate_rows(rows, response_length):
+    """Return the selected row count. Only the canonical encoding is accepted,
+    so equal selections always produce equal request ids."""
+    if not isinstance(rows, list):
+        raise ValueError("rows must be a list of [start, end) ranges")
+    count, previous = 0, -1
+    for item in rows:
+        if not isinstance(item, list) or len(item) != 2 or any(type(v) is not int for v in item):
+            raise ValueError("rows must contain [start, end) integer pairs")
+        start, end = item
+        if not previous < start < end <= response_length:
+            raise ValueError("rows must be sorted, nonempty, non-adjacent and inside the response")
+        count += end - start
+        previous = end
+    return count
+
+
+def rows_flags(rows, response_length):
+    flags = bytearray(response_length)
+    for start, end in rows:
+        flags[start:end] = b"\x01" * (end - start)
+    return bytes(flags)
+
+
+@dataclass(frozen=True)
+class Selection:
+    request: dict  # Target to GET or submit; differs from the original after reselection.
+    returned: int  # Rows in the teacher response.
+    read: bytes | None  # Rows to keep from the response, or None to keep all.
+    needed: int  # Rows the learner consumes.
+    stale: str | None  # Original request id when its rows do not cover the final mask.
+
+
+def resolve_selection(target, tokens, response_length, flags=None):
+    """Bind a target to this trajectory and map the final mask to teacher rows.
+
+    A final mask may only drop submitted rows, e.g. after a postprocessor.
+    If it needs a row the teacher was not asked for, request the final mask.
+    """
+    rows = target.get("rows")
+    if target["request_id"] != request_id(target["teacher_id"], target["version"], tokens, response_length, rows):
+        raise ValueError("Teacher target does not match this token trajectory")
+    if rows is None:
+        if flags is None or flags.count(1) == response_length:
+            return Selection(target, response_length, None, response_length, None)
+        return Selection(target, response_length, flags, flags.count(1), None)
+    submitted = validate_rows(rows, response_length)
+    if flags is None:
+        return Selection(target, submitted, None, submitted, None)
+    needed = flags.count(1)
+    kept = b"".join(flags[start:end] for start, end in rows)
+    if kept.count(1) == needed:
+        return Selection(target, submitted, None if needed == submitted else kept, needed, None)
+    rows = encode_rows(flags)
+    request = target | {
+        "rows": rows,
+        "request_id": request_id(target["teacher_id"], target["version"], tokens, response_length, rows),
+    }
+    return Selection(request, needed, None, needed, target["request_id"])
 
 
 def model_identity(checkpoint):
@@ -126,8 +220,11 @@ def read_bf16(readinto, content_length, name, shape, max_bytes, destination, mas
         start = end
 
 
-def read_tensor_response(response, name, shape, max_bytes):
-    """Compatibility reader for httpx. Only the current network chunk is retained."""
+def read_tensor_response(response, name, shape, max_bytes, mask=None):
+    """Compatibility reader for httpx. Only the current network chunk is retained.
+
+    With ``mask`` (0/1 bytes over the response rows), return only the kept rows.
+    """
     import torch
 
     response.raise_for_status()
@@ -147,15 +244,19 @@ def read_tensor_response(response, name, shape, max_bytes):
         current = current[count:]
         return count
 
-    tensor = torch.empty(shape, dtype=torch.bfloat16, device="cpu")
-    read_bf16(readinto, length, name, shape, max_bytes, memoryview(tensor.view(torch.uint8).numpy()).cast("B"))
+    rows = shape[0] if mask is None else mask.count(1)
+    tensor = torch.empty((rows, *shape[1:]), dtype=torch.bfloat16, device="cpu")
+    destination = memoryview(tensor.view(torch.uint8).numpy()).cast("B")
+    read_bf16(readinto, length, name, shape, max_bytes, destination, mask)
     if current or next(chunks, None):
         raise ValueError("Unexpected trailing teacher tensor data")
     return tensor
 
 
-def download_metrics(headers, teacher_id, elapsed, polls, tokens, rows):
+def download_metrics(headers, teacher_id, elapsed, polls, tokens, rows, selection=None):
     """Use the same counter and latency names on both transport paths."""
+    if selection is not None and headers.get("X-OPD-Rows", str(selection.returned)) != str(selection.returned):
+        raise ValueError("Teacher result row count differs from the requested selection")
     counters = {
         "hidden_ready_hits": int(polls == 1),
         "hidden_ready_misses": int(polls > 1),
@@ -164,6 +265,12 @@ def download_metrics(headers, teacher_id, elapsed, polls, tokens, rows):
         "teacher_input_tokens": tokens,
         "teacher_response_tokens": rows,
     }
+    if selection is not None:
+        counters.update(
+            hidden_returned_rows=selection.returned,
+            hidden_needed_rows=selection.needed,
+            hidden_selection_resubmits=int(selection.stale is not None),
+        )
     observations = {}
     for name in ("queue", "prefill", "d2h_wait", "serialize", "service"):
         value = headers.get(f"X-OPD-{name.replace('_', '-')}-S")

@@ -16,7 +16,7 @@ from slime.agent.aiohttp_threaded import run_app_in_thread
 from slime.observability.opd_metrics import get_collector
 from slime.opd.megatron import Targets
 from slime.opd.prefetch import HiddenPrefetch, HiddenTransport
-from slime.opd.protocol import request_id
+from slime.opd.protocol import encode_rows, request_id
 
 NUM_GPUS = 0
 
@@ -348,3 +348,72 @@ def test_prefetch_resume_with_relocated_teacher_and_two_steps(teacher, tmp_path,
     assert not hasattr(model._opd_targets, "transport")
     assert model._opd_targets.teacher_hashes["a", "1"] == heads["a"]["hash"]
     model._opd_targets.client.close()
+
+
+def select_rows(service, data, ids, i, rows, mask, status=()):
+    """Retarget sample ``i`` to a row-selected request; the teacher returns only ``rows``."""
+    tokens, final = data["_opd_cpu_inputs"][i]
+    final.copy_(torch.tensor(mask))
+    target = data["opd_targets"][i]
+    target.update(rows=rows, request_id=request_id("a", "1", tokens.tolist(), 4, rows))
+    full = service.values[ids[i]]
+    picked = [r for start, end in rows for r in range(start, end)]
+    service.values[target["request_id"]] = full[picked]
+    final_rows = encode_rows(bytes(mask))
+    key = request_id("a", "1", tokens.tolist(), 4, final_rows)
+    service.values.setdefault(key, full[[r for s, e in final_rows for r in range(s, e)]])
+    if status:
+        service.status[key] = list(status)
+    return target["request_id"], key
+
+
+def test_prefetch_selected_rows_subset_superset_and_skip(teacher):
+    service, runtime, data, ids = teacher
+    data["micro_batch_indices"] = [[0, 1], [2, 3]]
+    exact, _ = select_rows(service, data, ids, 0, [[1, 3]], [0, 1, 1, 0])
+    subset, _ = select_rows(service, data, ids, 1, [[1, 3]], [0, 0, 1, 0])
+    stale, fresh = select_rows(service, data, ids, 2, [[1, 2]], [0, 1, 1, 1], status=[404])
+    skipped, _ = select_rows(service, data, ids, 3, [], [0, 0, 0, 0])
+    io = HiddenTransport(runtime.cfg, "cpu")
+    try:
+        loader = HiddenPrefetch(runtime, data, io)
+        first = take(loader, data, [0, 1]).view(-1, 8)
+        second = take(loader, data, [2, 3]).view(-1, 8)
+        loader.finish()
+    finally:
+        io.close()
+    full = [service.values[k] for k in ids]
+    assert torch.equal(first, torch.cat([full[0][1:3], full[1][2:3]]))
+    assert torch.equal(second, full[2][1:4])
+    # The superset sample is resubmitted for exactly its final rows.
+    resubmitted = [p for p in service.submissions if p["request_id"] == fresh]
+    assert resubmitted and resubmitted[-1]["rows"] == [[1, 4]] and resubmitted[-1]["learner_request"]
+    assert skipped not in service.polls and stale not in service.polls
+    assert sorted(service.releases) == sorted([exact, subset, stale, fresh])
+    counters = get_collector().counters
+    assert counters["hidden_skipped_samples"] == 1
+    assert counters["hidden_returned_rows"] == 2 + 2 + 3
+    assert counters["hidden_needed_rows"] == 2 + 1 + 3
+    assert counters["hidden_selection_resubmits"] == 1
+
+
+def test_sync_hidden_with_selected_rows(teacher):
+    service, runtime, data, ids = teacher
+    tokens = [data["_opd_cpu_inputs"][i][0].tolist() for i in range(4)]
+    full = [service.values[k] for k in ids]
+    exact, _ = select_rows(service, data, ids, 0, [[1, 3]], [0, 1, 1, 0])
+    stale, fresh = select_rows(service, data, ids, 1, [[2, 3]], [1, 0, 1, 0], status=[404])
+    skipped, _ = select_rows(service, data, ids, 2, [], [0, 0, 0, 0])
+    targets = data["opd_targets"]
+    assert torch.equal(runtime.hidden(targets[0], tokens[0], 4, mask=bytes([0, 1, 1, 0])), full[0][1:3])
+    assert torch.equal(runtime.hidden(targets[0], tokens[0], 4, mask=bytes([0, 0, 1, 0])), full[0][2:3])
+    assert torch.equal(runtime.hidden(targets[1], tokens[1], 4, mask=bytes([1, 0, 1, 0])), full[1][[0, 2]])
+    assert service.releases.count(stale) == 1 and fresh in service.releases
+    assert get_collector().counters["hidden_selection_resubmits"] == 1
+    assert runtime.hidden(targets[2], tokens[2], 4, mask=bytes(4)).shape == (0, 8)
+    assert skipped not in service.polls
+    # Legacy target with a mask: the full response is downloaded and filtered on the learner.
+    assert torch.equal(runtime.hidden(targets[3], tokens[3], 4, mask=bytes([1, 0, 0, 1])), full[3][[0, 3]])
+    service.headers["X-OPD-Rows"] = "3"
+    with pytest.raises(ValueError, match="row count"):
+        runtime.hidden(targets[0], tokens[0], 4, mask=bytes([0, 1, 1, 0]))

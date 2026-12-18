@@ -52,6 +52,7 @@ def load_config(path):
         "hidden_prefetch": True,
         "hidden_prefetch_bytes": 512 * 1024**2,
         "hidden_prefetch_per_endpoint": 4,
+        "row_selection": "auto",
         "ep_align_microbatches": False,
         "max_policy_lag_optimizer_steps": 1,
     }
@@ -64,6 +65,11 @@ def load_config(path):
     cfg = defaults | cfg
     if cfg["backend"] not in {"torch", "tilelang"}:
         raise ValueError("OPD backend must be torch or tilelang")
+    # PyYAML reads unquoted off as False. Normalize before fingerprinting.
+    if cfg["row_selection"] is False:
+        cfg["row_selection"] = "off"
+    if cfg["row_selection"] not in ("auto", "required", "off"):
+        raise ValueError("row_selection must be auto, required or off")
     for key in (
         "chunk_tokens", "head_cache_bytes", "head_parallel_size", "max_context_tokens",
         "hidden_prefetch_bytes", "hidden_prefetch_per_endpoint",
