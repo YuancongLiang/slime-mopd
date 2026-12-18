@@ -122,3 +122,40 @@ async def tracked_post(post, client, url, payload, progress, **kwargs):
         # A missing version must still reach the collector as a hard error.
         progress.error = error
         raise
+
+
+def restore_generation_versions(result, histories):
+    """Recover all spans from adapters that only retain request terminal versions."""
+    segments = result if isinstance(result, list) else [result]
+    if not histories or not segments:
+        return
+
+    # A single trajectory may combine many requests, including after a partial
+    # retry. Preserve the prefix that predates this invocation. Do not infer
+    # request-to-segment assignments for a many-to-many custom adapter.
+    if len(segments) == 1:
+        assignments = [(segments[0], histories)]
+    elif len(segments) == len(histories):
+        assignments = [(segment, [history]) for segment, history in zip(segments, histories, strict=True)]
+    else:
+        assignments = []
+    for segment, requests in assignments:
+        existing = segment.weight_versions
+        if not isinstance(existing, (tuple, list)) or not existing:
+            continue  # Missing histories remain invalid at admission.
+        captured = [v for request in requests for v in request]
+        if set(captured).issubset(map(str, existing)):
+            continue
+        terminal = [request[-1] for request in requests]
+        if list(map(str, existing[-len(terminal):])) == terminal:
+            segment.weight_versions = [*existing[:-len(terminal)], *captured]
+        elif len(segments) == 1 and str(existing[-1]) == terminal[-1]:
+            # Some adapters only store the last version of the whole turn.
+            segment.weight_versions = [*existing[:-1], *captured]
+
+    reported = {
+        str(v) for segment in segments if isinstance(segment.weight_versions, (list, tuple))
+        for v in segment.weight_versions
+    }
+    if any(v not in reported for history in histories for v in history):
+        raise ValueError("Custom generator lost observed weight versions. Cannot safely determine rollout age")

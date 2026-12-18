@@ -567,3 +567,20 @@ def test_inflight_does_not_hide_malformed_sibling_behind_stale_version():
     waiting.response_length = 1
     with pytest.raises(ValueError, match="weight_versions"):
         oldest_group_version([leaf(0, 1), waiting], partial=True)
+
+
+def test_custom_generator_cannot_hide_stale_spans_in_a_merged_trajectory():
+    from slime.rollout.sglang_progress import restore_generation_versions
+
+    histories = [["7", "10"], ["11"]]
+    for prefix, observed in [([], ["11"]), (["8"], ["8", "10", "11"])]:
+        sample = leaf(0, *observed)
+        restore_generation_versions(sample, histories)
+        assert sample.weight_versions == [*prefix, "7", "10", "11"]
+        assert group_staleness(sample, 11) == 4
+        assert StalenessBudget(settings(), 0).stale([sample])
+    segments = [leaf(0, "10"), leaf(1, "11")]
+    restore_generation_versions(segments, histories)
+    assert [s.weight_versions for s in segments] == histories
+    with pytest.raises(ValueError, match="lost observed"):
+        restore_generation_versions([*segments[1:], leaf(2, "11"), leaf(3, "11")], histories)

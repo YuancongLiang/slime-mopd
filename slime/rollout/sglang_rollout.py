@@ -352,7 +352,7 @@ async def generate_and_rm(
 
             tracked = current_generation.get() is not None and custom_func_path is not None
             if tracked:
-                from slime.rollout.sglang_progress import request_histories
+                from slime.rollout.sglang_progress import request_histories, restore_generation_versions
 
                 histories = []
                 binding = request_histories.set(histories)
@@ -365,13 +365,7 @@ async def generate_and_rm(
                 if tracked:
                     request_histories.reset(binding)
             if tracked and histories:
-                # rollout_environment returns one segment per model request
-                # and only exposes the last version of each response.
-                segments = sample if isinstance(sample, list) else [sample]
-                if len(histories) == len(segments):
-                    for segment, versions in zip(segments, histories, strict=True):
-                        if len(versions) > 1 and list(map(str, segment.weight_versions)) == [versions[-1]]:
-                            segment.weight_versions = versions
+                restore_generation_versions(sample, histories)
     finally:
         state.semaphore.release()
 
