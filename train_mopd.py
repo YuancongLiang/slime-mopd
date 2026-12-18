@@ -50,27 +50,44 @@ def train_loop(args, pgs, rollout_manager, per_epoch):
         if args.eval_interval is not None and not args.skip_eval_before_train:
             ray.get(submit_rollout(rollout_manager, actor, config, args.start_rollout_id, evaluation=True))
         for rollout_id in range(args.start_rollout_id, args.num_rollout):
+            step_start = time.perf_counter()
             opd_metrics.begin()
             if prefetched is None:
                 current = ray.get(submit_rollout(rollout_manager, actor, config, rollout_id))
             else:
                 current, prefetched = prefetched, None
+            rollout_ready = time.perf_counter()
             checkpoint_due = should_run_periodic_action(rollout_id, args.save_interval, per_epoch, args.num_rollout)
             if should_prefetch(config, rollout_id, args.num_rollout, checkpoint_due):
                 pending = rollout_manager.generate.remote(rollout_id + 1)
             learner_results = ray.get(actor.async_train(rollout_id, current))
             ray.get(rollout_manager.training_completed.remote(rollout_id))
+            trained = time.perf_counter()
             excluded_s = 0.0
             if checkpoint_due:
-                save_start = time.perf_counter()
                 save_checkpoint(args, rollout_id, actor, None, rollout_manager, actor_trains=True)
-                excluded_s = time.perf_counter() - save_start
+                excluded_s = time.perf_counter() - trained
             # Finish student generation before publishing; teacher prefill is frozen and may continue.
             if pending is not None:
                 prefetched = ray.get(pending)
                 pending = None
+            publication_start = time.perf_counter()
             actor.update_weights()
+            published = time.perf_counter()
             workload = ray.get(rollout_manager.pop_opd_metrics.remote(rollout_id))
+            # Wall times include synchronization across all participants. With
+            # prefetch, admission only measures the exposed wait for this step.
+            workload = dict(workload or {})
+            workload.update({
+                "perf/opd_rollout_wait_s": rollout_ready - step_start,
+                "perf/opd_train_wall_s": trained - rollout_ready,
+                "perf/opd_prefetch_join_s": publication_start - trained - excluded_s,
+                "perf/opd_update_weights_s": published - publication_start,
+                "perf/opd_checkpoint_s": excluded_s,
+                "perf/opd_step_wall_s": published - step_start,
+                "opd/row_selection": config.get("row_selection", "auto"),
+                "opd/routing_replay": bool(getattr(args, "use_rollout_routing_replay", False)),
+            })
             opd_metrics.finish(rollout_id, learner_results, workload, excluded_s)
             if should_run_periodic_action(rollout_id, args.eval_interval, per_epoch):
                 ray.get(submit_rollout(rollout_manager, actor, config, rollout_id, evaluation=True))

@@ -584,3 +584,47 @@ def test_row_selection_is_performance_only(tmp_path):
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="row_selection"):
         load_config(path)
+
+
+def test_coordinator_wall_times_split_checkpoint_and_prefetch(monkeypatch):
+    import train_mopd as driver
+
+    clock = [0]
+    records = []
+
+    def spend(seconds):
+        clock[0] += seconds
+
+    manager = Namespace(
+        generate=Namespace(remote=lambda i: "pending" if i else "first"),
+        training_ready=Namespace(remote=lambda: None),
+        training_completed=Namespace(remote=lambda i: None),
+        pop_opd_metrics=Namespace(remote=lambda i: {"opd/workload_hash": str(i)}),
+    )
+    actor = Namespace(update_weights=lambda: spend(5), async_train=lambda i, data: spend(7))
+
+    def get(ref):
+        spend(3 if ref == "first" else 2 if ref == "pending" else 0)
+        return ref
+
+    metrics = Namespace(begin=lambda: None, finish=lambda *items: records.append(items))
+    monkeypatch.setattr(driver, "PipelineMetrics", lambda args: metrics)
+    monkeypatch.setattr(driver, "create_training_models", lambda *args: (actor, None))
+    monkeypatch.setattr(driver, "save_checkpoint", lambda *args, **kw: spend(11))
+    monkeypatch.setattr(driver, "time", Namespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(driver, "ray", Namespace(get=get))
+    args = Namespace(
+        opd_resolved=dict(prefetch_rollouts=True, sync_policy_binding=False, row_selection="off"),
+        start_rollout_id=0, num_rollout=2, save_interval=2, eval_interval=None, use_rollout_routing_replay=True,
+    )
+    driver.train_loop(args, None, manager, 2)
+    for i, (_, _, record, excluded) in enumerate(records):
+        assert record["opd/workload_hash"] == str(i)
+        assert record["opd/routing_replay"] and record["opd/row_selection"] == "off"
+        assert record["perf/opd_rollout_wait_s"] == (3, 0)[i]
+        assert record["perf/opd_prefetch_join_s"] == (2, 0)[i]
+        assert record["perf/opd_checkpoint_s"] == excluded == (0, 11)[i]
+        assert record["perf/opd_train_wall_s"] == 7
+        assert record["perf/opd_update_weights_s"] == 5
+        assert record["perf/opd_step_wall_s"] == (17, 23)[i]
+    assert len(records) == 2
