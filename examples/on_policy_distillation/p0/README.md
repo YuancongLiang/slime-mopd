@@ -1,0 +1,13 @@
+# Full-vocabulary MOPD diagnostics
+
+These scripts instrument a single-node Slime run from a separate Python path. They do not change the default trainer or any configuration defaults. Use a new process and empty trace directories per run. All participants must share the host clock. The supplied measurement code assumes one student, one teacher, one TP2 rollout engine, one optimizer step per rollout, PP=CP=1 and unsharded DP heads.
+
+Set `D=$PWD/examples/on_policy_distillation/p0` and prepend `$D/hooks:$D` to PYTHONPATH **only for this experiment**. Python loads the local sitecustomize when it starts. Set `P0_SERVER_TIMES` to an existing directory in the SGLang process and `P0_METRICS` to another existing directory for the training driver and Ray workers. Use fresh Ray processes so the variables reach workers. Leave both unset outside the profiling run. Weight transfer timings include CUDA synchronization per bucket and are intended for comparisons with identical instrumentation.
+
+- The learner records optimizer state bytes by actual tensor dtype and device, gradient norms and start/end times. The rollout function records response lengths, versions and request IDs. The standard Slime metrics file must be in the learner trace directory.
+- `stages.py` joins host timestamps and OPD metrics, checks each TP peer received a full logical payload and measures the union of SGLang load intervals. The phase totals have different clocks and overlapping CPU and GPU work. Never add receive time to send time.
+- To collect holdout KL, set `P` to the experiment directory, `WORK` to local scratch, `STUDENT` to the HF directory and `SERVER` to the initial SGLang URL. Prepare `$P/heldout.jsonl` with 128 disjoint chat prompts and `metadata.digest` per row. Use `$P/run/base.yaml` with the same teacher registry as training and the teacher ID `qwen35_9b`. Run `python "$D/freeze.py"` once. Retain frozen.jsonl, frozen_targets.json and the local frozen tensor directory for all arms. A new student needs a new experiment directory.
+- Set `P0_HOLDOUT=10` on the training processes to perform a no-grad forward every ten optimizer steps after update and before publication. Evaluation uses natural routing, verifies frozen row digests, sums KL in FP64, and counts TP leaders once. Exclude evaluation steps from timing. The DP size must divide 32.
+- For the two-turn math setup, use `--custom-generate-function-path turns.two_turns` with thinking disabled in the template and ample context for both turns. `preset.py` reads compatible Qwen MoE dimensions from the student HF config.
+
+Run CPU tests with `python -m pytest -q -o addopts='' "$D/test_p0.py"`.
