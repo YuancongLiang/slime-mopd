@@ -84,7 +84,9 @@ def return_stale_group(args, source, group, *, original=None, early=False, obser
                 if hasattr(first, key):
                     setattr(prompt, key, getattr(first, key))
         release_rollout_publications(group, args)
-        source.add_samples([original])
+        # An explicitly discarded draw can start a fresh isolated episode.
+        # A transport retry or a restored lease must retain its original key.
+        getattr(source, "add_stale_samples", source.add_samples)([original])
     # Plain scalars survive both the local ready queue and Straw's explicit codec.
     return {"discarded_tokens": discarded, "early_abort_groups": int(early), "estimated_saved_tokens": saved}
 

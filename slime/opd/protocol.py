@@ -142,12 +142,22 @@ def verify_info(info, teacher_id, teacher, identity):
     if type(info.get("hidden_size")) is not int or info["hidden_size"] <= 0:
         raise ValueError(f"Teacher {teacher_id} hidden_size mismatch")
     expected = identity | {"model_hash": teacher.get("model_hash", identity["model_hash"])}
+    if type(info.get("vocab_size")) is not int or info["vocab_size"] <= 0:
+        raise ValueError("Teacher vocab_size mismatch")
     if teacher.get("model_hash"):
         expected.pop("hidden_size", None)
     for key, value in expected.items():
         if info.get(key) != value:
             raise ValueError(f"Teacher {teacher_id} {key} mismatch: {info.get(key)!r} != {value!r}")
-    if not isinstance(info.get("head_hash"), str) or len(info["head_hash"]) != 64:
+    limit = info.get("padded_vocab_size", info["vocab_size"])
+    if type(limit) is not int or limit < info["vocab_size"]:
+        raise ValueError("Teacher padded_vocab_size cannot cover the valid vocabulary")
+    if info.get("head_dtype", "BF16") != "BF16":
+        raise ValueError("Teacher head_dtype must be BF16")
+    if "head_shard_v1" in info.get("features", ()) and not {"padded_vocab_size", "head_dtype"} <= info.keys():
+        raise ValueError("Missing head_shard_v1 capabilities")
+    digest = info.get("head_hash")
+    if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in digest):
         raise ValueError("Teacher response has no valid head hash")
 
 

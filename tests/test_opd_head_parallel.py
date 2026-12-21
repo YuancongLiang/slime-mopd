@@ -106,6 +106,7 @@ def _check(hp, tp, device, dtype, tied, case):
         actual = torch.zeros_like(expected)
         ws = Workspace()
         for idx, th, tw, partition in groups:
+            entropy = {"student": None}
             values = fused_linear_reverse_kl(
                 h[idx],
                 weight,
@@ -117,7 +118,10 @@ def _check(hp, tp, device, dtype, tied, case):
                 workspace=ws,
                 accumulate_main_grad=True,
                 row_weights=scale[idx] if eager else None,
+                entropy=entropy,
             )
+            p = (h[idx].detach() @ weight.detach()[:vocab].t()).log_softmax(-1)
+            torch.testing.assert_close(entropy["student"], -(p.exp() * p).sum(-1), atol=2e-5, rtol=1e-5)
             actual = actual.index_copy(0, idx, values)
         (actual * scale).sum().backward()
         assert weight.grad_added_to_main_grad

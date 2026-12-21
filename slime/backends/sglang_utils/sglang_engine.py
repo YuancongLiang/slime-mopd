@@ -78,7 +78,11 @@ def _launch_server(server_args, parent_pid):
     if getattr(server_args, "encoder_only", False):
         from sglang.srt.disaggregation.encoder.http_server import launch_server
     else:
-        from sglang.srt.entrypoints.http_server import launch_server
+        from sglang.srt.entrypoints import http_server
+
+        launch_server = http_server.launch_server
+        if getattr(server_args, "skip_server_warmup", False):
+            _defer_early_freeze(http_server)
     from sglang.srt.utils import kill_itself_when_parent_died
 
     # A wedged actor cannot run shutdown(). Its server must still release GPUs
@@ -86,6 +90,29 @@ def _launch_server(server_args, parent_pid):
     kill_itself_when_parent_died()
     if os.getppid() == parent_pid:
         launch_server(server_args)
+
+
+def _defer_early_freeze(http_server):
+    """Only in our server child. SGLang's warmup thread can beat Uvicorn.listen()."""
+    import socket
+    from urllib.parse import urlsplit
+
+    original = getattr(http_server, "_freeze_gc_after_server_warmup", None)
+    if original is None:
+        return
+
+    def after_listen(server_args):
+        url = urlsplit(server_args.url())
+        for _ in range(50):
+            try:
+                with socket.create_connection((url.hostname, url.port), timeout=0.1):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        # Keep SGLang's own authentication, TLS and warning on real failures.
+        return original(server_args)
+
+    http_server._freeze_gc_after_server_warmup = after_listen
 
 
 def _prepare_server_stdin():

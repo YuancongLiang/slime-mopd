@@ -56,7 +56,18 @@ def reduce_train_step_metrics(
     else:
         num_samples_or_tokens = step_global_batch_size
         cp_factor = 1
-    return {key: value * cp_factor / num_samples_or_tokens for key, value in zip(keys, values[1:], strict=False)}
+    raw = dict(zip(keys, values[1:], strict=True))
+    entropy = {}
+    # DP*CP sums contain one copy per selected row, regardless of TP/HP
+    # replicas, microbatch size, or the sample/segment loss denominator.
+    if "opd_entropy_tokens" in raw:
+        count = raw.pop("opd_entropy_tokens")
+        entropy.update(opd_entropy_tokens=count, opd_entropy_valid=int(count > 0))
+        for name in ("opd_student_entropy", "opd_teacher_entropy"):
+            total = raw.pop(name + "_sum", None)
+            if count and total is not None:
+                entropy[name] = total / count
+    return {key: value * cp_factor / num_samples_or_tokens for key, value in raw.items()} | entropy
 
 
 def rollout_log_metric_contribution(

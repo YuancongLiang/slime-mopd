@@ -125,13 +125,28 @@ def start_rollout_servers(args, pg) -> tuple[dict[str, Any], list[Any]]:
                 port_cursors,
             )
         else:
-            server_groups = []
+            server_groups = [placement.create(cfg, router_ip, router_port) for cfg in model_config.server_groups]
             init_handles = []
-            for group_config in model_config.server_groups:
-                group = placement.create(group_config, router_ip, router_port)
-                handles, port_cursors = group.start_engines(port_cursors)
-                init_handles.extend(handles)
-                server_groups.append(group)
+            if len(server_groups) == 1:
+                init_handles, port_cursors = server_groups[0].start_engines(port_cursors)
+            else:
+                # Queue both pools before the first remote port probe. Keep
+                # allocation ordered across pools to avoid overlapping ranges.
+                created = []
+                try:
+                    for group in server_groups:
+                        created.append(group.create_engines())
+                    for group, actors in zip(server_groups, created, strict=True):
+                        handles, port_cursors = group.start_engines(port_cursors, created=actors)
+                        init_handles.extend(handles)
+                except BaseException:
+                    import ray
+
+                    for group in server_groups:
+                        for actor in group.all_engines:
+                            if actor is not None:
+                                ray.kill(actor, no_restart=True)
+                    raise
 
         pending_init_handles.extend(init_handles)
         servers[model_config.name] = RolloutServer(

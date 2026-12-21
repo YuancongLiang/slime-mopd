@@ -47,6 +47,7 @@ def _worker(rank, world, rendezvous, valid, cuda):
         local.zero_out_wgrad = True
         gradients = []
         for fused in (False, True):
+            entropy = {"student": None, "teacher": None}
             local.main_grad.zero_()
             values = fused_linear_reverse_kl(
                 h,
@@ -58,9 +59,12 @@ def _worker(rank, world, rendezvous, valid, cuda):
                 chunk_tokens=4,
                 backend="tilelang" if cuda else "torch",
                 accumulate_main_grad=True,
+                entropy=entropy,
                 row_weights=torch.ones_like(actual) if fused else None,
             )
             grad, _ = torch.autograd.grad(values.sum(), (h, local))
+            for name, logp in (("student", p), ("teacher", q)):
+                torch.testing.assert_close(entropy[name], -(logp.exp() * logp).sum(-1), atol=2e-5, rtol=1e-5)
             torch.testing.assert_close(values, actual, rtol=0, atol=0)
             torch.testing.assert_close(grad, actual_dh, rtol=0, atol=0)
             gradients.append(local.main_grad.clone())

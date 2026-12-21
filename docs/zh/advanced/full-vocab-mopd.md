@@ -219,3 +219,15 @@ torchrun --standalone --nproc-per-node=4 -m slime.opd.benchmark --compare-backwa
 低显存条件下梯度收尾阶段平均每批约 490 ms，包含框架的缓存清理。learner 耗时中位数从 563.27 ms 变为 567.33 ms。这里无法确认整步有稳定提速。结果仅覆盖小模型训练端和固定轨迹，线上 SGLang 采集及完整 19B-A3B 仍需单独验证。
 
 当前要求纯文本、BF16、无 bias 的 head、PP=CP=1。拒绝 VPP、MTP、FP8、partial rollout 等未适配组合。teacher 每副本常驻一个主干，数量受 GPU 容量限制，没有 CPU/NVMe 主干换入换出。权重发布复用原实现，尚非双 snapshot 完全异步 publisher。固定 workspace 覆盖大型 OPD vocabulary 临时张量，不代表整个框架零动态分配。
+
+### 冻结输出层的预检、填充与缓存
+
+完整词表训练在恢复状态和建立并行组之后、首批生成之前，按实际学生输出层检查每个教师副本。有效词表和 tokenizer 必须匹配，异构教师需配置独立的 `model_hash`。教师 TP 与学生 TP 可以不同。协议 1 的 `/info` 增加 `head_shard_v1` 能力、`head_dtype=BF16` 和 `padded_vocab_size`。有效行摘要仍覆盖 `[0,vocab_size)`。带能力的服务通过 `HEAD /head?start=…&count=…` 校验请求，不序列化权重。旧服务只试读分片内最后一个有效行。客户端先检查 HTTP 状态，再检查响应头、权重版本、摘要、宽度、行数和类型。
+
+学生多出的填充行在本地补零。教师不能提供的有效行不能用零代替。启动时每个实际分片须满足 `rows × teacher_hidden_size × 2 ≤ head_cache_bytes`，多个教师共用一个微批次时，运行中再验证共同驻留的字节总量。冻结 head 首用时才下载。稠密 DP 可配置 `dense_share_heads: true` 并保留 `ep_share_heads: true`，按相同词表分片由 DP leader 下载并广播，包含跨节点 DP。共享集合超预算时沿用有界 LRU。稠密共享默认关闭，EP 和 head parallel 原有选项保持不变。
+
+### 精确预测熵
+
+`student_entropy_interval` 与 `teacher_entropy_interval` 独立控制，默认均为 0。设为正整数 N 时在 `train/step % N == 0` 记录。先对各自的 logits 除以对应的 `student_temperature`、`teacher_temperature`，再计算有效词表上的熵，单位为 nat。设减去全局行最大值后的 logits 为 x，则 H = log(Σ exp(x)) − Σ x exp(x) / Σ exp(x)。复用同一分块投影和 FP32 行统计，两个可选矩随现有 TP 或 head 组的 SUM 一起归约。没有新增投影、整段 logits 缓存或教师请求。
+
+只取 loss mask 非零的生成行，去除提示词、环境观测和 padding。head 分片返回本地所有的行，DP 汇总所有微批次的熵之和与有效 token 数，再相除。TP 副本不重复计数。该分母独立于原有按样本归一化的 KL 损失。训练日志与 W&B 使用 `train/opd_student_entropy`、`train/opd_teacher_entropy`、`train/opd_entropy_tokens`、`train/opd_entropy_valid`。零行时有效标记为 0 且不报均值。`opd_metrics.jsonl` 的 `opd/entropy_steps` 保留各次更新的步号和同一组指标，只有一个采样步时也写入顶层。采样负对数概率仍按原定义记录。

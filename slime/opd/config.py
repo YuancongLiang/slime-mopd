@@ -37,6 +37,8 @@ def load_config(path):
     defaults = {
         "backend": "tilelang",
         "chunk_tokens": 256,
+        "student_entropy_interval": 0,
+        "teacher_entropy_interval": 0,
         "fused_backward": True,
         "student_temperature": 1.0,
         "teacher_temperature": 1.0,
@@ -49,6 +51,7 @@ def load_config(path):
         "prefetch_rollouts": False,
         "sync_policy_binding": False,
         "ep_share_heads": True,
+        "dense_share_heads": False,
         "hidden_prefetch": True,
         "hidden_prefetch_bytes": 512 * 1024**2,
         "hidden_prefetch_per_endpoint": 4,
@@ -75,8 +78,10 @@ def load_config(path):
         "hidden_prefetch_bytes", "hidden_prefetch_per_endpoint",
     ):
         _positive(cfg[key], key, integer=True)
+    for key in ("student_entropy_interval", "teacher_entropy_interval"):
+        _positive(cfg[key], key, integer=True, zero=True)
     _positive(cfg["max_policy_lag_optimizer_steps"], "max_policy_lag_optimizer_steps", integer=True, zero=True)
-    for key in ("fused_backward", "ep_share_heads", "hidden_prefetch", "ep_align_microbatches"):
+    for key in ("fused_backward", "ep_share_heads", "dense_share_heads", "hidden_prefetch", "ep_align_microbatches"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if type(cfg["prefetch_rollouts"]) is not bool:

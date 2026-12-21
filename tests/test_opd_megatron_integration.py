@@ -224,3 +224,27 @@ def test_mixed_teachers_and_scheduled_rollout_weights(monkeypatch):
     for old, new in zip(*results, strict=True):
         assert old.count_nonzero()
         torch.testing.assert_close(new, old, atol=0, rtol=0)
+
+    cfg.update(student_entropy_interval=2, teacher_entropy_interval=3)
+    for step, keys in [(1, []), (2, ["student"]), (3, ["teacher"]), (6, ["student", "teacher"])]:
+        args._opd_train_step = step
+        layer.weight.main_grad = accumulated.clone()
+        with distillation_head(args, model, batch, num_microbatches=3, step_global_batch_size=7, grad_scale_func=scale):
+            values, _ = layer(hidden)
+        scheduled, normalizer, report = loss_function(args, batch, 3, 7, values.transpose(0, 1))
+        dh, _ = torch.autograd.grad(scale(scheduled / normalizer / 3), (hidden, layer.weight))
+        for before, after in zip(results[0], (values, dh, layer.weight.main_grad), strict=True):
+            torch.testing.assert_close(after, before, atol=0, rtol=0)
+        if not keys:
+            assert "_opd_entropy" not in batch
+            continue
+        assert batch["_opd_entropy"]["opd_entropy_tokens"] == 5
+        assert set(report["keys"]) == {"opd_reverse_kl", "opd_entropy_tokens"} | {
+            f"opd_{key}_entropy_sum" for key in keys
+        }
+    for mask in batch["loss_masks"]:
+        mask.zero_()
+    with torch.no_grad(), distillation_head(args, model, batch):
+        layer(hidden)
+    assert all(v == 0 for v in batch["_opd_entropy"].values())
+    assert not any(t.requires_grad for t in batch["_opd_entropy"].values())

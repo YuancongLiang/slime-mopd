@@ -106,13 +106,66 @@ class Targets:
             raise ValueError("Teacher replicas advertise different heads for the same immutable version")
         return info
 
+    def _shard(self, info, start, count):
+        if start < 0 or count < 1:
+            raise ValueError("Invalid learner head shard")
+        if count * info["hidden_size"] * 2 > self.cfg["head_cache_bytes"]:
+            raise ValueError("One frozen head shard exceeds head_cache_bytes")
+        # Old servers promise only real rows. A learner may have more padding
+        # than its teacher, or even an entirely padded TP rank.
+        limit = info.get("padded_vocab_size", info["vocab_size"])
+        return max(0, min(count, limit - start))
+
+    @staticmethod
+    def _check_response(response, info, start, count):
+        response.raise_for_status()
+        if response.headers.get("X-OPD-Head") != info["head_hash"]:
+            raise ValueError("Teacher head changed during loading")
+        if "head_shard_v1" in info.get("features", ()):
+            for key, expected in (
+                ("Version", info["version"]), ("Start", start), ("Rows", count),
+                ("Width", info["hidden_size"]), ("Dtype", "BF16"),
+            ):
+                if response.headers.get("X-OPD-" + key) != str(expected):
+                    raise ValueError(f"Teacher head shard {key} mismatch")
+
+    def preflight(self, weight, rank, size):
+        if weight.ndim != 2 or weight.dtype != torch.bfloat16:
+            raise ValueError("MOPD needs a 2D BF16 learner head")
+        if weight.shape[1] != self.identity["hidden_size"]:
+            raise ValueError("Learner head width disagrees with its model identity")
+        count = weight.shape[0]
+        if not 0 <= rank < size or count * size < self.identity["vocab_size"]:
+            raise ValueError("Learner head partition cannot cover the valid vocabulary")
+        start = rank * count
+        for name, teacher in self.cfg["teachers"].items():
+            for url in teacher["endpoints"]:
+                endpoint = url.rstrip("/")
+                target = dict(teacher_id=name, version=teacher["version"], endpoint=endpoint)
+                info = self.info(target)
+                if self.cfg.get("row_selection") == "required" and "row_selection" not in info.get("features", ()):
+                    raise ValueError("Teacher lacks required row_selection support")
+                take = self._shard(info, start, count)
+                if not take:
+                    continue
+                if "head_shard_v1" in info.get("features", ()):
+                    response = self.client.head(endpoint + "/head", params={"start": start, "count": take})
+                    self._check_response(response, info, start, take)
+                else:
+                    # Legacy aiohttp HEAD handlers may build the entire payload.
+                    # Check the last requested row, including its actual tensor schema.
+                    last = start + take - 1
+                    with self.client.stream("GET", endpoint + "/head", params={"start": last, "count": 1}) as r:
+                        self._check_response(r, info, last, 1)
+                        read_tensor_response(r, "head", (1, info["hidden_size"]), 2 * info["hidden_size"] + 65536)
+
     def head(self, target, weight, rank, *, reserved_bytes=0):
         collector = get_collector()
         info = self.info(target)
         count, width = weight.shape[0], info["hidden_size"]
         required = count * width * 2
-        if required > self.cfg["head_cache_bytes"]:
-            raise ValueError("One frozen head shard exceeds head_cache_bytes")
+        start = rank * count
+        take = self._shard(info, start, count)
         if reserved_bytes + required > self.cfg["head_cache_bytes"]:
             raise ValueError("Microbatch frozen heads exceed head_cache_bytes; increase budget or reduce packing")
         key = (target["teacher_id"], info["version"], info["head_hash"], rank, weight.shape[0])
@@ -122,13 +175,17 @@ class Targets:
             return self.heads[key]
         collector.add("head_cache_misses", 1)
         started = time.perf_counter()
-        with self.client.stream(
-            "GET", target["endpoint"] + "/head", params={"start": rank * count, "count": count}
-        ) as r:
-            if r.headers.get("X-OPD-Head") != info["head_hash"]:
-                raise ValueError("Teacher head changed during loading")
-            head = read_tensor_response(r, "head", (count, width), required + 65536)
-            collector.add("head_download_bytes", int(r.headers.get("content-length", required)))
+        if take:
+            with self.client.stream(
+                "GET", target["endpoint"] + "/head", params={"start": start, "count": take}
+            ) as r:
+                self._check_response(r, info, start, take)
+                head = read_tensor_response(r, "head", (take, width), take * width * 2 + 65536)
+                collector.add("head_download_bytes", int(r.headers["content-length"]))
+            if take != count:
+                head = torch.nn.functional.pad(head, (0, 0, 0, count - take))
+        else:
+            head = torch.zeros((count, width), dtype=torch.bfloat16, device="cpu")
         elapsed = time.perf_counter() - started
         collector.add("head_download_s", elapsed)
         collector.observe("head_download_latency_s", elapsed)
@@ -457,8 +514,19 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
         # when the entire microbatch was masked out.
         # Autograd visits the index_copy chain in reverse. Preserve that
         # FP32 main_grad accumulation order when moving dW into forward.
+        batch.pop("_opd_entropy", None)
+        step = getattr(args, "_opd_train_step", 0)
+        keys = [
+            key for key in ("student", "teacher")
+            if (interval := runtime.cfg.get(f"{key}_entropy_interval", 0)) and step % interval == 0
+        ]
+        if keys:
+            metrics = {f"opd_{key}_entropy_sum": output.new_zeros(()) for key in keys}
+            metrics["opd_entropy_tokens"] = output.new_zeros(())
+            batch["_opd_entropy"] = metrics
         ordered = reversed(groups) if weights is not None and hp is None else groups
         for rows, teacher_hidden, teacher_head, partition in ordered:
+            entropy = dict.fromkeys(keys) if keys else None
             values = fused_linear_reverse_kl(
                 hidden.index_select(0, rows),
                 weight if weight is not None else layer.weight,
@@ -467,6 +535,7 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
                 vocab_size=runtime.identity["vocab_size"],
                 tp_group=group if hp is None else None,
                 head_rows=partition,
+                entropy=entropy,
                 chunk_tokens=runtime.cfg["chunk_tokens"],
                 student_temperature=runtime.cfg["student_temperature"],
                 teacher_temperature=runtime.cfg["teacher_temperature"],
@@ -475,6 +544,11 @@ def distillation_head(args, model, batch, *, num_microbatches=1, step_global_bat
                 accumulate_main_grad=True,
                 row_weights=weights.index_select(0, rows) if weights is not None else None,
             )
+            if entropy:
+                # rows contains only selected, non-padding positions on this DP rank.
+                metrics["opd_entropy_tokens"] += rows.numel()
+                for key, values_per_row in entropy.items():
+                    metrics[f"opd_{key}_entropy_sum"] += values_per_row.sum()
             output = output.index_copy(0, rows, values)
         return output[:, None, None], None
 
@@ -502,4 +576,39 @@ def loss(args, batch, output, sum_of_sample_mean):
                 collector.add(prefix + "kl_sample_sum", kl_sum / count.clamp_min(1))
                 collector.add(prefix + "kl_sample_count", count > 0)
     value = sum_of_sample_mean(torch.cat(parts))
-    return value * args.opd_resolved["coefficient"], {"opd_reverse_kl": value.detach()}
+    return value * args.opd_resolved["coefficient"], {"opd_reverse_kl": value.detach(), **batch.get("_opd_entropy", {})}
+
+
+def preflight_heads(args, model):
+    """Check real learner shards after resume and before any generation."""
+    from megatron.core import mpu
+    from slime.utils.distributed_utils import get_gloo_group
+
+    error = signature = None
+    try:
+        module = unwrap(model)
+        if not hasattr(module, "_opd_targets"):
+            module._opd_targets = Targets(args)
+        runtime = module._opd_targets
+        weight = head_weight(module)
+        if module.output_layer.bias is not None:
+            raise ValueError("MOPD requires a bias-free head")
+        tp = mpu.get_tensor_model_parallel_world_size()
+        if weight.shape[0] * tp != args.padded_vocab_size:
+            raise ValueError("Learner TP partition disagrees with padded_vocab_size")
+        if hp := runtime.head_parallel:
+            weight = weight[:hp.shard_size(runtime.identity["vocab_size"])]
+            rank, size = hp.rank, hp.size
+        else:
+            rank, size = mpu.get_tensor_model_parallel_rank(), mpu.get_tensor_model_parallel_world_size()
+        runtime.preflight(weight, rank, size)
+        signature = (weight.shape[0], size, runtime.teacher_widths, runtime.teacher_hashes)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    control = get_gloo_group()
+    reports = [None] * dist.get_world_size(control)
+    dist.all_gather_object(reports, (error, signature), group=control)
+    if errors := [message for message, _ in reports if message]:
+        raise RuntimeError(f"MOPD head preflight failed: {errors[0]}")
+    if any(candidate != signature for _, candidate in reports):
+        raise RuntimeError("MOPD head preflight found inconsistent replica metadata or weight partitions")

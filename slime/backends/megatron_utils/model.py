@@ -908,6 +908,8 @@ def train(
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
 
+        if getattr(args, "loss_type", None) == "full_vocab_opd":
+            args._opd_train_step = rollout_id * num_steps_per_rollout + step_id
         # Run training step.
         loss_dict, grad_norm = train_one_step(
             args,
@@ -1010,6 +1012,12 @@ def train(
             # Per-step gbs — uneven step sizes are easy to miss without this.
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
             log_dict["train/step"] = accumulated_step_id
+            if "train/opd_entropy_tokens" in log_dict:
+                from slime.observability.opd_metrics import get_collector
+
+                get_collector().entropy_steps.append({
+                    k: v for k, v in log_dict.items() if k == "train/step" or k.startswith("train/opd_") and "entropy" in k
+                })
             if agreement is not None and step_id == num_steps_per_rollout - 1:
                 log_dict.update(agreement.report(rollout_id, accumulated_step_id))
             logging_utils.log(args, log_dict, step_key="train/step")

@@ -125,18 +125,30 @@ class RayTrainGroup:
         # Create worker actors
         self._actor_handlers = []
         master_addr, master_port = None, None
-        for rank in range(world_size):
-            actor = TrainRayActor.options(
-                num_cpus=num_gpus_per_actor,
-                num_gpus=num_gpus_per_actor,
-                scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=reordered_bundle_indices[rank],
-                ),
-            ).remote(world_size, rank, master_addr, master_port)
-            if rank == 0:
-                master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
-            self._actor_handlers.append(actor)
+        # Built-in workers can import and construct concurrently. Custom actors
+        # retain their original constructor contract, including the master address.
+        try:
+            for rank in range(world_size):
+                actor = TrainRayActor.options(
+                    num_cpus=num_gpus_per_actor,
+                    num_gpus=num_gpus_per_actor,
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pg,
+                        placement_group_bundle_index=reordered_bundle_indices[rank],
+                    ),
+                ).remote(world_size, rank, master_addr, master_port)
+                self._actor_handlers.append(actor)
+                if rank == 0 and self._actor_cls is not None:
+                    master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
+            if self._actor_cls is None and world_size > 1:
+                first, *peers = self._actor_handlers
+                address, port = ray.get(first.get_master_addr_and_port.remote())
+                ray.get([peer.configure_master.remote(address, port) for peer in peers])
+        except BaseException:
+            for actor in self._actor_handlers:
+                ray.kill(actor, no_restart=True)
+            self._actor_handlers.clear()
+            raise
         if self._rollout_manager is not None:
             # Register before model initialization can OOM. The serving owner
             # can then release all ranks even if the manager also disappears.

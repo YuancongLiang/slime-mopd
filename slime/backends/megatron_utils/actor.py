@@ -175,6 +175,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 from slime.opd.head_parallel import initialize_head_parallel
 
                 initialize_head_parallel(args, self.model[0])
+            from slime.opd.megatron import preflight_heads
+
+            preflight_heads(args, self.model[0])
 
         # empty cache after initialization
         clear_memory()
@@ -605,7 +608,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 enable_log_prob_capture()
             target_context = nullcontext()
             if self.args.loss_type == "full_vocab_opd" and (
-                self.args.expert_model_parallel_size > 1 or self.args.opd_resolved["head_parallel_size"] > 1
+                self.args.expert_model_parallel_size > 1
+                or self.args.opd_resolved["head_parallel_size"] > 1
+                or self.args.opd_resolved.get("dense_share_heads", False)
             ):
                 from slime.opd.expert_parallel import ep_targets
 

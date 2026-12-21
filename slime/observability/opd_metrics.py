@@ -19,6 +19,7 @@ class Collector:
         self.observations = defaultdict(list)
         self.events = []
         self.ep_load = None
+        self.entropy_steps = []
 
     def start(self, args, batch_id):
         self.__init__()
@@ -159,6 +160,7 @@ def finish_learner(args):
     collector.add("peak_allocated_gib", torch.cuda.max_memory_allocated() / 1024**3)
     collector.add("peak_reserved_gib", torch.cuda.max_memory_reserved() / 1024**3)
     record = collector.snapshot()
+    record["entropy_steps"] = collector.entropy_steps
     if "head_loss_backward_s" in record["counters"]:
         record["counters"]["head_loss_s"] = sum(
             record["counters"].get(key + "_s", 0) for key in ("head_loss_forward", "head_loss_backward")
@@ -178,6 +180,9 @@ def finish_learner(args):
     collector.enabled = False
     if dist.get_rank() == 0:
         result = aggregate(records)
+        for item in records:
+            if item["entropy_steps"]:
+                result["entropy_steps"] = item["entropy_steps"]
         accesses = result.get("head_cache_hits", 0) + result.get("head_cache_misses", 0)
         if accesses:
             result["head_cache_hit_ratio"] = result.get("head_cache_hits", 0) / accesses
@@ -268,7 +273,7 @@ class PipelineMetrics:
         self.elapsed += seconds
         self.tokens += effective
         record = dict(workload)
-        record.update({f"perf/opd_{key}": value for key, value in learner.items() if key != "gpu"})
+        record.update({f"perf/opd_{key}": value for key, value in learner.items() if key not in ("gpu", "entropy_steps")})
         record.update(
             {
                 "opd/step": batch_id,
@@ -287,7 +292,7 @@ class PipelineMetrics:
                 "opd/head_parallel_size": config.get("head_parallel_size", 1) if objective == "full_vocab_reverse_kl" else None,
                 "opd/ep_options": {
                     k: config[k]
-                    for k in ("ep_align_microbatches", "ep_share_heads")
+                    for k in ("ep_align_microbatches", "ep_share_heads", "dense_share_heads")
                     if k in config
                 },
                 "opd/conditions": {
@@ -354,6 +359,11 @@ class PipelineMetrics:
                 record[f"perf/opd_{scope}_ms_per_1k_tokens"] = learner[scope + "_s"] * 1e6 / effective
         record = {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in record.items()}
         log(self.args, {k: v for k, v in record.items() if isinstance(v, (int, float))}, step_key="opd/step")
+        # Already emitted by the train logger with the correct optimizer step.
+        if steps := learner.get("entropy_steps"):
+            record["opd/entropy_steps"] = steps
+            if len(steps) == 1:
+                record.update(steps[0])
         directory = getattr(self.args, "opd_metrics_dir", None) or self.args.save
         if directory:
             path = Path(directory) / "opd_metrics.jsonl"

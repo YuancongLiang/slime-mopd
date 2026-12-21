@@ -77,6 +77,7 @@ def test_pipeline_records_successful_counts_and_resumes_checkpoint_boundary(tmp_
     learner = [{"effective_tokens": 100, "computed_tokens": 120, "learner_s": 0.5, "gpu": "test", "kl": float("nan")}]
     pipeline = PipelineMetrics(args)
     pipeline.begin()
+    learner[0]["entropy_steps"] = [{"train/step": 0, "train/opd_entropy_tokens": 100, "train/opd_student_entropy": 2.5}]
     pipeline.finish(0, learner, {"opd/workload_hash": "same"})
     args.start_rollout_id = 1
     pipeline = PipelineMetrics(args)
@@ -90,6 +91,9 @@ def test_pipeline_records_successful_counts_and_resumes_checkpoint_boundary(tmp_
     assert records[0]["opd/conditions"]["gpu"] == "test"
     assert records[0]["opd/conditions"]["student_temperature"] == 0.8
     assert records[0]["perf/opd_kl"] is None
+    assert records[0]["train/opd_student_entropy"] == 2.5
+    assert records[0]["opd/entropy_steps"] == learner[0]["entropy_steps"]
+    assert "perf/opd_entropy_steps" not in records[0]
 
 
 def test_ep_balance_matches_only_simultaneous_peers_and_includes_non_tp_leaders():

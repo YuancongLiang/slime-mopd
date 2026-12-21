@@ -213,15 +213,26 @@ class TargetStore:
             }
 
 
-def build_app(store, head):
+def build_app(store, head, *, padded_vocab_size=None):
     import torch
     from aiohttp import web
     from safetensors.torch import save
 
     app = web.Application(client_max_size=16 * 1024**2)
 
+    valid, width = store.info["vocab_size"], store.info["hidden_size"]
+    limit = valid if padded_vocab_size is None else padded_vocab_size
+    if head.shape != (valid, width) or head.dtype != torch.bfloat16:
+        raise ValueError("Expected a trimmed BF16 teacher head matching /info")
+    if type(limit) is not int or limit < valid:
+        raise ValueError("Invalid teacher padded_vocab_size")
+    advertised = dict(
+        store.info, padded_vocab_size=limit, head_dtype="BF16",
+        features=sorted(set(store.info.get("features", ())) | {"head_shard_v1"}),
+    )
+
     async def info(request):
-        return web.json_response(store.info)
+        return web.json_response(advertised)
 
     async def loads(request):
         return web.json_response(store.stats())
@@ -264,15 +275,27 @@ def build_app(store, head):
     async def get_head(request):
         try:
             start, count = int(request.query["start"]), int(request.query["count"])
-            if start < 0 or count <= 0 or count > head.shape[0] or start > head.shape[0] + count:
+            if start < 0 or count <= 0 or start + count > limit:
                 raise ValueError("Invalid head shard")
+            # HEAD and GET have exactly the same bounds. Never serialize a
+            # weight-sized response just to check a learner's partition.
+            headers = {
+                "X-OPD-Head": store.info["head_hash"],
+                "X-OPD-Version": store.info["version"],
+                "X-OPD-Start": str(start),
+                "X-OPD-Rows": str(count),
+                "X-OPD-Width": str(width),
+                "X-OPD-Dtype": "BF16",
+            }
+            if request.method == "HEAD":
+                return web.Response(headers=headers)
             shard = head[start : start + count]
             if shard.shape[0] < count:
                 shard = torch.nn.functional.pad(shard, (0, 0, 0, count - shard.shape[0]))
             return web.Response(
                 body=save({"head": shard}),
                 content_type="application/octet-stream",
-                headers={"X-OPD-Head": store.info["head_hash"]},
+                headers=headers,
             )
         except (ValueError, KeyError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -511,7 +534,11 @@ def main():
             args.opd_server_max_context,
             args.opd_server_ttl,
         )
-        handle = run_app_in_thread(build_app(store, head), host=args.opd_server_host, port=args.opd_server_port)
+        handle = run_app_in_thread(
+            build_app(store, head, padded_vocab_size=args.padded_vocab_size),
+            host=args.opd_server_host,
+            port=args.opd_server_port,
+        )
 
     # The frozen server always intercepts output_layer.forward. Once the
     # HTTP head is on CPU, untied projection shards have no GPU consumers.

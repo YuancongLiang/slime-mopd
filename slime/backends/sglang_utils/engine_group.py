@@ -147,22 +147,11 @@ class ServerGroup:
             "moe_dp_size": int(overrides.get("moe_dp_size", getattr(self.args, "sglang_moe_dp_size", 1))),
         }
 
-    def start_engines(self, port_cursors: dict[int, int] | None = None) -> tuple[list, dict[int, int]]:
-        """Create Ray actors, allocate ports, and fire ``engine.init()`` without waiting.
-
-        Returns ``(init_handles, port_cursors)`` where *init_handles* is a list
-        of Ray ObjectRefs and *port_cursors* maps node index → next free port.
-        The caller should ``ray.get()`` on the handles to block until the
-        engines are healthy, and pass *port_cursors* to the next server group
-        so that different groups on the same node don't race for ports.
-
-        Placeholder groups (worker_type="placeholder") skip engine creation entirely.
-        """
-        if port_cursors is None:
-            port_cursors = {}
+    def create_engines(self):
+        """Submit actors without waiting for their imports or probing ports."""
         if self.args.debug_train_only or self.worker_type == "placeholder":
             self.num_new_engines = 0
-            return [], port_cursors
+            return []
 
         num_gpus_per_engine_on_node = min(self.num_gpus_per_engine, self.args.num_gpus_per_node)
 
@@ -246,6 +235,22 @@ class ServerGroup:
 
         self.num_new_engines = len(rollout_engines)
 
+        return rollout_engines
+
+    def start_engines(self, port_cursors: dict[int, int] | None = None, *, created=None) -> tuple[list, dict[int, int]]:
+        """Create Ray actors, allocate ports, and fire ``engine.init()`` without waiting.
+
+        Returns ``(init_handles, port_cursors)`` where *init_handles* is a list
+        of Ray ObjectRefs and *port_cursors* maps node index → next free port.
+        The caller should ``ray.get()`` on the handles to block until the
+        engines are healthy, and pass *port_cursors* to the next server group
+        so that different groups on the same node don't race for ports.
+
+        Placeholder groups (worker_type="placeholder") skip engine creation entirely.
+        """
+        if port_cursors is None:
+            port_cursors = {}
+        rollout_engines = self.create_engines() if created is None else created
         if self.num_new_engines == 0:
             return [], port_cursors
 
@@ -505,62 +510,40 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 ):
     """Allocate rank-local SGLang and distributed-init ports for one group."""
     gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
-    num_engines_per_node = max(1, args.num_gpus_per_node // gpus_per_engine)
-    addr_and_ports: dict[int, dict] = {}
-    node_port_cursor: dict[int, int] = {}
-
-    visited_nodes = set()
-    for rank, engine in rollout_engines:
-        local_rank = rank - rank_offset
-        node_index = local_rank // num_engines_per_node
-        if node_index in visited_nodes:
-            continue
-        visited_nodes.add(node_index)
-        num_engines_on_this_node = num_engines_per_node - (local_rank % num_engines_per_node)
-
-        def get_addr_and_ports(engine, node_idx):
-            start_port = node_port_cursor.get(node_idx, base_port)
-
-            def port(consecutive=1):
-                nonlocal start_port
-                _, allocated_port = ray.get(
-                    engine._get_current_node_ip_and_free_port.remote(
-                        start_port=start_port,
-                        consecutive=consecutive,
-                    )
-                )
-                start_port = allocated_port + consecutive
-                node_port_cursor[node_idx] = start_port
-                return allocated_port
-
-            def addr():
-                address, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
-                return address
-
-            return addr, port
-
-        get_addr, get_port = get_addr_and_ports(engine, node_index)
-
-        for i in range(num_engines_on_this_node):
-            current_rank = rank + i
-            addr_and_ports.setdefault(current_rank, {})
-            addr_and_ports[current_rank]["host"] = get_addr()
-            addr_and_ports[current_rank]["port"] = get_port()
-            addr_and_ports[current_rank]["nccl_port"] = get_port()
-
+    # Partial groups, offsets and recovery may straddle physical nodes.
+    # Probe actual hosts in parallel, then one contiguous port range per host.
+    hosts = ray.get([engine._get_current_node_ip_and_free_port.remote() for _, engine in rollout_engines])
+    by_host = {}
+    for pair, (host, _) in zip(rollout_engines, hosts, strict=True):
+        by_host.setdefault(host, []).append(pair)
+    span = 30 + args.sglang_dp_size
+    stride = 2 + int(worker_type == "prefill") + span
+    ranges = ray.get([
+        pairs[0][1]._get_current_node_ip_and_free_port.remote(start_port=base_port, consecutive=stride * len(pairs))
+        for pairs in by_host.values()
+    ])
+    addr_and_ports = {}
+    node_port_cursor = {}
+    for i, ((host, pairs), (actual, start)) in enumerate(zip(by_host.items(), ranges, strict=True)):
+        if actual != host or start < base_port or start + len(pairs) * stride > 65536:
+            raise RuntimeError("Invalid SGLang host or free port range")
+        for rank, _ in pairs:
+            info = {"host": host, "port": start, "nccl_port": start + 1}
             if worker_type == "prefill":
-                addr_and_ports[current_rank]["disaggregation_bootstrap_port"] = get_port()
-
-        if gpus_per_engine > args.num_gpus_per_node:
-            num_node_per_engine = gpus_per_engine // args.num_gpus_per_node
-            if local_rank % num_node_per_engine == 0:
-                dist_init_addr = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
-                for i in range(num_node_per_engine):
-                    addr_and_ports.setdefault(rank + i, {})
-                    addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
-        else:
-            for i in range(num_engines_on_this_node):
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
+                info["disaggregation_bootstrap_port"] = start + 2
+            addr_and_ports[rank] = info
+            start += stride
+        node_port_cursor[i] = start
+    nodes_per_engine = max(1, gpus_per_engine // args.num_gpus_per_node)
+    for rank, info in addr_and_ports.items():
+        first = rank - (rank - rank_offset) % nodes_per_engine
+        if first not in addr_and_ports:
+            raise ValueError("Multi-node recovery must include the engine's first rank")
+        leader = addr_and_ports[first]
+        host = leader["host"]
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        info["dist_init_addr"] = f"{host}:{leader['port'] + stride - span}"
 
     for rank, _ in rollout_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

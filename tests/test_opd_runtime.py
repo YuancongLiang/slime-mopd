@@ -166,13 +166,41 @@ def test_target_store_bounds_and_idempotency():
     assert store.submit(other) == other["request_id"]
 
 
+def test_teacher_head_full_padded_vocab_shard():
+    from slime.agent.aiohttp_threaded import run_app_in_thread
+
+    store, _ = store_and_payload()
+    head = torch.randn(20, 8, dtype=torch.bfloat16)
+    handle = run_app_in_thread(build_app(store, head, padded_vocab_size=24), host="127.0.0.1", port=0)
+    url = f"http://127.0.0.1:{handle.port}/head"
+    try:
+        with httpx.Client(trust_env=False) as client:
+            info = client.get(url.replace("/head", "/info")).json()
+            assert info["padded_vocab_size"] == 24 and info["vocab_size"] == 20
+            assert info["head_dtype"] == "BF16" and "head_shard_v1" in info["features"]
+            check = client.head(url, params={"start": 16, "count": 8})
+            assert check.status_code == 200 and not check.content
+            assert check.headers["X-OPD-Start"] == "16" and check.headers["X-OPD-Rows"] == "8"
+            assert client.head(url, params={"start": 16, "count": 9}).status_code == 400
+            with client.stream("GET", url, params={"start": 0, "count": 24}) as response:
+                response.raise_for_status()
+                assert response.headers["X-OPD-Head"] == store.info["head_hash"]
+                shard = read_tensor_response(response, "head", (24, 8), 65536)
+            torch.testing.assert_close(shard[:20], head)
+            assert not shard[20:].count_nonzero()
+            for start, count in [(0, 25), (-1, 20), (0, 0)]:
+                assert client.get(url, params={"start": start, "count": count}).status_code == 400
+    finally:
+        handle.stop()
+
+
 def test_hidden_http_roundtrip_and_padding():
     from slime.agent.aiohttp_threaded import run_app_in_thread
 
     store, payload = store_and_payload()
     head = torch.randn(20, 8, dtype=torch.bfloat16)
     hidden = torch.randn(2, 8, dtype=torch.bfloat16)
-    handle = run_app_in_thread(build_app(store, head), host="127.0.0.1", port=0)
+    handle = run_app_in_thread(build_app(store, head, padded_vocab_size=25), host="127.0.0.1", port=0)
     url = f"http://127.0.0.1:{handle.port}"
     try:
         with httpx.Client(trust_env=False) as client:
@@ -628,3 +656,76 @@ def test_coordinator_wall_times_split_checkpoint_and_prefetch(monkeypatch):
         assert record["perf/opd_update_weights_s"] == 5
         assert record["perf/opd_step_wall_s"] == (17, 23)[i]
     assert len(records) == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_learner_preflight_and_cache(monkeypatch, legacy):
+    from slime.opd import megatron
+
+    data = torch.randn(20, 8, dtype=torch.bfloat16)
+    identity = dict(vocab_size=20, hidden_size=4, model_hash="s")
+    info = dict(protocol=1, teacher_id="a", version="v1", head_hash="a"*64,
+                vocab_size=20, hidden_size=8, model_hash="t")
+    if not legacy:
+        info.update(features=["head_shard_v1"], padded_vocab_size=24, head_dtype="BF16")
+    calls = []
+
+    def serve(req):
+        if req.url.path == "/info":
+            return httpx.Response(200, json=info)
+        start, count = [int(req.url.params[k]) for k in ("start", "count")]
+        calls.append((req.method, start, count))
+        assert start + count <= info.get("padded_vocab_size", 20)
+        headers = {"X-OPD-Head":info["head_hash"], "X-OPD-Version":"v1", "X-OPD-Dtype":"BF16",
+                   "X-OPD-Start":str(start), "X-OPD-Width":"8", "X-OPD-Rows":str(count)}
+        shard = torch.nn.functional.pad(data[start:start+count], (0, 0, 0, max(0, start+count-20)))
+        content = save({"head":shard}) if req.method == "GET" else b""
+        return httpx.Response(200, headers=headers, content=content)
+
+    monkeypatch.setattr(megatron, "model_identity", lambda _: identity)
+    cfg = dict(timeout_seconds=2, head_cache_bytes=1024, teachers={
+        "a": dict(version="v1", model_hash="t", endpoints=["http://example"])
+    })
+    r = megatron.Targets(Namespace(opd_resolved=cfg, hf_checkpoint="unused"))
+    r.client.close()
+    target = dict(teacher_id="a", version="v1", endpoint="http://example")
+    with httpx.Client(transport=httpx.MockTransport(serve)) as r.client:
+        weight = torch.zeros(16, 4, dtype=torch.bfloat16)
+        r.preflight(weight, 1, 2)
+        assert calls == ([("GET",19,1)] if legacy else [("HEAD",16,8)])
+        actual = r.head(target, weight, 1)
+        assert torch.equal(actual[:4], data[16:]) and not actual[4:].count_nonzero()
+        assert r.head(target, weight, 1) is actual
+        assert not r.head(target,weight,2).count_nonzero()
+        assert len(calls) == 2
+        with pytest.raises(ValueError, match="cover"):
+            r.preflight(weight,0,1)
+        with pytest.raises(ValueError, match="BF16"):
+            r.preflight(weight.float(),0,2)
+        cfg["head_cache_bytes"]=200
+        with pytest.raises(ValueError, match="head_cache_bytes"):
+            r.preflight(weight,1,2)
+        response = httpx.Response(400, request=httpx.Request("HEAD","http://example/head"))
+        with pytest.raises(httpx.HTTPStatusError):
+            r._check_response(response,info,16,4)
+        if not legacy:
+            with pytest.raises(ValueError,match="Width"):
+                response = r.client.head("http://example/head?start=16&count=4")
+                response.headers["X-OPD-Width"] = "9"
+                r._check_response(response,info,16,4)
+
+
+@pytest.mark.parametrize("field, value", [("head_dtype","FP16"), ("padded_vocab_size",19)])
+def test_head_capability_validation(field, value):
+    info = store_and_payload()[0].info | {"protocol":1, "model_hash":"s",field:value}
+    with pytest.raises(ValueError, match=field):
+        verify_info(info, "a", {"version":"v1"}, {"model_hash":"s","vocab_size":20})
+
+
+@pytest.mark.parametrize("v", [-1, True, 1.25])
+def test_entropy_interval_validation(v, tmp_path):
+    path, raw = config_file(tmp_path)
+    raw["opd"]["teacher_entropy_interval"] = v
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError):
+        load_config(path)

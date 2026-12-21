@@ -405,7 +405,11 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
                 )
             try:
                 budget.reject(verdict)
-            except RuntimeError:
+                # Exact-quota schedulers may need to regenerate this slot.
+                # Stale groups have already taken their own requeue path.
+                if group is not None and (requeue := getattr(worker, "requeue_rejected", None)):
+                    await asyncio.to_thread(requeue, group, verdict)
+            except Exception:
                 worker.pause(drain=False)
                 raise
             reason = verdict.reason or "dynamic_filter"

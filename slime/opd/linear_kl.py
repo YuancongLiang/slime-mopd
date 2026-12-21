@@ -69,14 +69,23 @@ def _reduce(tensor, op, group):
             dist.all_reduce(tensor, op=op, group=group)
 
 
-def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0, *, keep_gradient_inputs=False):
+def _entropy(moments, outputs):
+    # With x = logits - max(logits), H = log(sum(exp(x))) - E[x].
+    for i, key in enumerate(outputs or ()):
+        total = moments[0 if key == "student" else 1]
+        outputs[key].copy_(total.log() - moments[3 + i] / total)
+
+
+def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0, *, keep_gradient_inputs=False, entropy=None):
     if valid == 0 and (group is None or dist.get_world_size(group) == 1):
         zeros = s.new_zeros(s.shape[0], dtype=torch.float32)
+        for key in entropy or ():
+            entropy[key].zero_()
         return zeros, s.new_zeros((4, s.shape[0]), dtype=torch.float32)
     if backend == "tilelang":
         from .tilelang_kl import statistics
 
-        return statistics(s, t, valid, group, ts, tt)
+        return statistics(s, t, valid, group, ts, tt, entropy)
     # Ignore padded columns entirely, including on an empty TP shard.
     s, t = s[:, :valid], t[:, :valid]
     if valid:
@@ -88,12 +97,19 @@ def _stats(s, t, valid, group, backend, ts=1.0, tt=1.0, *, keep_gradient_inputs=
     t.sub_(maxima[1, :, None])
     difference = s - t
     sum_s, sum_t = s.exp_().sum(-1), t.exp_().sum(-1)
+    # Consume the teacher buffer first. xlogy(0, 0) is zero even when
+    # exp underflows. No extra [chunk, vocab] tensor or projection.
+    extra = []
+    for key in entropy or ():
+        p = t if key == "teacher" else s
+        extra.append(torch.xlogy(p, p, out=t).sum(-1))
     if keep_gradient_inputs:
         # Reuse the consumed teacher projection for the centered logit
         # difference. The student buffer already holds exp(s - max_s).
         t.copy_(difference)
-    moments = torch.stack((sum_s, sum_t, difference.mul_(s).sum(-1)))
+    moments = torch.stack((sum_s, sum_t, difference.mul_(s).sum(-1), *extra))
     _reduce(moments, dist.ReduceOp.SUM, group)
+    _entropy(moments, entropy)
     mean = moments[2] / moments[0]
     kl = mean - moments[0].log() + moments[1].log()
     return kl, torch.stack((maxima[0], maxima[1], moments[0], mean))
@@ -184,6 +200,7 @@ class _LinearReverseKL(torch.autograd.Function):
         accumulate_main_grad,
         row_weights,
         rows,
+        entropy,
     ):
         rank = dist.get_rank(group) if group is not None else 0
         shard = teacher_weight.shape[0]
@@ -204,6 +221,8 @@ class _LinearReverseKL(torch.autograd.Function):
                     row_weights = rows.gather(row_weights)
             n = hidden.shape[0]
             loss = torch.empty(n, dtype=dtype, device=hidden.device)
+            # Fixed order is part of the TP collective contract.
+            outputs = {key: torch.empty_like(loss) for key in ("teacher", "student") if entropy and key in entropy}
             if fused:
                 dh = _hidden_partials(hidden, rows)
             else:
@@ -214,7 +233,10 @@ class _LinearReverseKL(torch.autograd.Function):
                     s, t, projection = _project_pair(
                         hidden[start:end], weight, teacher_hidden[start:end], teacher_weight, scratch, ts, tt, backend
                     )
-                    loss[start:end], stats = _stats(s, t, valid, group, backend, ts, tt, keep_gradient_inputs=fused)
+                    loss[start:end], stats = _stats(
+                        s, t, valid, group, backend, ts, tt, keep_gradient_inputs=fused,
+                        entropy={k: v[start:end] for k, v in outputs.items()} if outputs else None,
+                    )
                     if fused:
                         dz = _gradient(
                             s, t, valid, stats, row_weights[start:end], ts, backend, ts=ts, tt=tt, from_stats=True
@@ -228,6 +250,8 @@ class _LinearReverseKL(torch.autograd.Function):
                     dh = rows.reduce_scatter(dh, hidden.dtype)
             elif fused:
                 _reduce(dh, dist.ReduceOp.SUM, group)
+        for key, values in outputs.items():
+            entropy[key] = values if rows is None else values[rows.local]
         ctx.fused = fused
         if fused:
             ctx.save_for_backward(dh, parameter, expected)
@@ -248,7 +272,7 @@ class _LinearReverseKL(torch.autograd.Function):
                         "update. Discard this step and check the loss scaling or set opd.fused_backward=false."
                     )
                 dw = _dummy_wgrad(weight) if weight.requires_grad else None
-            return (dh, dw) + (None,) * 12
+            return (dh, dw) + (None,) * 13
 
         hidden, parameter, th, tw, saved = ctx.saved_tensors
         valid, group, chunk, ts, tt, backend, workspace, main_grad, rows, shard = ctx.options
@@ -276,7 +300,7 @@ class _LinearReverseKL(torch.autograd.Function):
                 _reduce(dh, dist.ReduceOp.SUM, group)
         if main_grad and parameter.requires_grad:
             result = _dummy_wgrad(parameter)
-        return (dh, result) + (None,) * 12
+        return (dh, result) + (None,) * 13
 
 
 def fused_linear_reverse_kl(
@@ -295,8 +319,11 @@ def fused_linear_reverse_kl(
     accumulate_main_grad=False,
     row_weights=None,
     head_rows=None,
+    entropy=None,
 ):
-    """Passing the exact loss derivative per row enables eager Megatron gradients."""
+    """Pass row_weights for eager gradients. Optional entropy dict receives detached local rows in nats."""
+    if entropy is not None and (not isinstance(entropy, dict) or entropy.keys() - {"teacher", "student"}):
+        raise ValueError("entropy must be a dict keyed by student and/or teacher")
     if hidden.ndim != 2 or weight.ndim != 2 or hidden.shape[1] != weight.shape[1]:
         raise ValueError("Expected hidden [rows,H] and head [local_vocab,H]")
     columns = weight.shape[0]
@@ -366,4 +393,5 @@ def fused_linear_reverse_kl(
         accumulate_main_grad,
         row_weights,
         head_rows,
+        entropy,
     )
