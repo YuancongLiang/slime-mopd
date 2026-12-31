@@ -1161,6 +1161,7 @@ def policy_loss_function(
     """
     pg_loss_type = get_pg_loss_type(args)
     use_score_centering = getattr(args, "use_score_centering", False)
+    clip_counts = {}
     advantages = torch.cat(batch["advantages"], dim=0)
     old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch.get("log_probs")
 
@@ -1245,6 +1246,15 @@ def policy_loss_function(
             args.eps_clip_high,
             eps_clip_c=args.eps_clip_c,
         )
+        if getattr(args, "log_ppo_clip_stats", False):
+            from slime.utils.ppo_utils import ppo_clip_counts
+
+            token_sum = get_sum_of_sample_mean(
+                total_lengths, response_lengths, batch["loss_masks"], calculate_per_token_loss=True
+            )
+            clip_counts = ppo_clip_counts(
+                ppo_kl, advantages, args.eps_clip, args.eps_clip_high, args.eps_clip_c, token_sum
+            )
 
     if args.use_opsm:
         pg_loss = pg_loss * opsm_mask
@@ -1353,6 +1363,7 @@ def policy_loss_function(
         train_rollout_logprob_abs_diff = sum_of_sample_mean((log_probs_to_compare - rollout_log_probs).abs())
 
     reported_loss = {
+        **clip_counts,
         "loss": loss.clone().detach(),
         "pg_loss": pg_loss.clone().detach(),
         "entropy_loss": entropy_loss.clone().detach(),

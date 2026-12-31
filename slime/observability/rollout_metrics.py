@@ -166,6 +166,8 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
         return {}
 
     def _is_zero_std(samples: list[Sample]):
+        if any(s.reward is None or (s.metadata or {}).get("reward_valid") is False for s in samples):
+            return False
         rewards = [sample.get_reward_value(args) for sample in samples]
         return len(rewards) == 0 or all(rewards[0] == r for r in rewards)
 

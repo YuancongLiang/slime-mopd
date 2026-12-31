@@ -364,6 +364,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--sync-policy-binding",
+                action="store_true",
+                help="Verify each synchronous RL publication, engine set and per-request weight version.",
+            )
+            parser.add_argument(
                 "--max-rollout-staleness",
                 type=int,
                 default=None,
@@ -1096,6 +1101,22 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Choose KL loss type: kl, k2, k3, low_var_kl",
             )
             parser.add_argument(
+                "--gspo-ratio-scope",
+                choices=["trajectory", "segment"],
+                default="trajectory",
+                help="A trajectory ratio requires a single sequence. Opt in to independent ratios for split trajectories.",
+            )
+            parser.add_argument(
+                "--allow-partial-rollout-groups",
+                action="store_true",
+                help="Allow fewer than K complete attempts in a prompt group. Never allow incomplete trajectories.",
+            )
+            parser.add_argument(
+                "--allow-rollout-tail-drop",
+                action="store_true",
+                help="Allow dropping the final incomplete optimizer step instead of failing the rollout plan.",
+            )
+            parser.add_argument(
                 "--advantage-estimator",
                 type=str,
                 choices=[
@@ -1397,6 +1418,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help="Whether to log information for multi-turn rollout.",
+            )
+            parser.add_argument(
+                "--log-ppo-clip-stats",
+                action="store_true",
+                help="Report action-token counts, out-of-band ratios and directional PPO clipping before TIS.",
             )
             parser.add_argument(
                 "--log-passrate",
@@ -2237,6 +2263,11 @@ def slime_validate_args(args):
         args.eval_function_path = args.rollout_function_path
 
     if args.num_steps_per_rollout is not None:
+        if args.num_steps_per_rollout <= 0 or (
+            args.rollout_batch_size * args.n_samples_per_prompt % args.num_steps_per_rollout
+            and not getattr(args, "allow_rollout_tail_drop", False)
+        ):
+            raise ValueError("Rollout attempts must divide evenly across --num-steps-per-rollout")
         global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
         if args.global_batch_size is not None:
             assert args.global_batch_size == global_batch_size, (
@@ -2364,6 +2395,9 @@ def slime_validate_args(args):
         if args.eval_function_path is None:
             args.eval_function_path = "slime.rollout.sglang_rollout.generate_rollout"
 
+    from slime.utils.sync_policy import validate_config as validate_sync_policy
+
+    validate_sync_policy(args)
     if getattr(args, "max_rollout_staleness", None) is not None:
         from slime.utils.staleness import fully_async_metrics_enabled
 

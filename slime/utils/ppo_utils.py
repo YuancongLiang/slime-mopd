@@ -293,7 +293,8 @@ def compute_gspo_kl(
     return ppo_kl
 
 
-@torch.compile(dynamic=True)
+# Keep PPO clipping eager. A compiled graph can reuse stale scalar clip bounds
+# across calls, changing both the clipping mask and the policy gradient.
 def compute_policy_loss(
     ppo_kl: torch.Tensor,
     advantages: torch.Tensor,
@@ -318,6 +319,28 @@ def compute_policy_loss(
         pg_losses = clip_pg_losses1
 
     return pg_losses, clipfrac
+
+
+@torch.no_grad()
+def ppo_clip_counts(ppo_kl, advantages, eps_clip, eps_clip_high, eps_clip_c, token_sum):
+    """Independent, action-masked PPO audit before optional off-policy filtering."""
+    ratio = (-ppo_kl).exp()
+    low, high = ratio < 1 - eps_clip, ratio > 1 + eps_clip_high
+    pos, neg = advantages > 0, advantages < 0
+    cuts = (pos & high) | (neg & low)
+    if eps_clip_c is not None:
+        cuts |= neg & (ratio > eps_clip_c)
+    return {
+        f"ppo_clip/{name}": token_sum(mask.float())
+        for name, mask in {
+            "positive": pos,
+            "negative": neg,
+            "zero": advantages == 0,
+            "outside": low | high,
+            "positive_cut": pos & cuts,
+            "negative_cut": neg & cuts,
+        }.items()
+    }
 
 
 @torch.compile(dynamic=True)

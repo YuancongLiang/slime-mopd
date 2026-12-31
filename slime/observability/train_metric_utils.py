@@ -57,6 +57,15 @@ def reduce_train_step_metrics(
         num_samples_or_tokens = step_global_batch_size
         cp_factor = 1
     raw = dict(zip(keys, values[1:], strict=True))
+    counts = {key: raw.pop(key) for key in keys if key.startswith("ppo_clip/")}
+    if counts:
+        total = sum(counts[f"ppo_clip/{name}"] for name in ("positive", "negative", "zero"))
+        cut = counts["ppo_clip/positive_cut"] + counts["ppo_clip/negative_cut"]
+        counts["ppo_clip/outside_rate"] = counts["ppo_clip/outside"] / total if total else 0.0
+        counts["ppo_clip/cut_rate"] = cut / total if total else 0.0
+        for sign in ("positive", "negative"):
+            n = counts[f"ppo_clip/{sign}"]
+            counts[f"ppo_clip/{sign}_cut_rate"] = counts[f"ppo_clip/{sign}_cut"] / n if n else 0.0
     entropy = {}
     # DP*CP sums contain one copy per selected row, regardless of TP/HP
     # replicas, microbatch size, or the sample/segment loss denominator.
@@ -67,7 +76,7 @@ def reduce_train_step_metrics(
             total = raw.pop(name + "_sum", None)
             if count and total is not None:
                 entropy[name] = total / count
-    return {key: value * cp_factor / num_samples_or_tokens for key, value in raw.items()} | entropy
+    return {key: value * cp_factor / num_samples_or_tokens for key, value in raw.items()} | entropy | counts
 
 
 def rollout_log_metric_contribution(
@@ -188,6 +197,7 @@ def log_rollout_data(
             "micro_batch_indices",
             "source_names",
             "local_raw_reward",
+            "passrate_metrics",
             "opd_targets",
             "_opd_cpu_inputs",
             "opd_domains",
@@ -357,20 +367,21 @@ def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutB
 
 
 def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
-    """Compute and report pass@k metrics from grouped ``raw_reward`` values."""
+    """Use the admission-time global summary, including when replaying a Straw conversion."""
     from megatron.core import mpu
 
     if mpu.get_tensor_model_parallel_rank() != 0 or not mpu.is_pipeline_last_stage():
         return
 
-    log_dict = {}
-    for key, value in rollout_data.items():
-        if key == "raw_reward":
-            log_dict |= compute_pass_rate(
-                flat_rewards=value,
-                group_size=args.n_samples_per_prompt,
-                num_groups=args.rollout_batch_size,
-            )
+    log_dict = rollout_data.get("passrate_metrics")
+    if log_dict is None:
+        # Old flat archives did not retain group identities. Never reshape a
+        # segmented payload or invent a denominator for an incomplete archive.
+        raw = rollout_data.get("raw_reward", [])
+        if len(raw) != args.n_samples_per_prompt * args.rollout_batch_size:
+            logger.warning("Skipping pass@k for a legacy batch without attempt identities")
+            return
+        log_dict = compute_pass_rate(raw, args.n_samples_per_prompt, args.rollout_batch_size)
     gather_log_data("passrate", args, rollout_id, log_dict)
 
 

@@ -40,7 +40,7 @@ def staleness_enabled(args) -> bool:
 def require_version(value, *, source="serving") -> int:
     """Strict version clock for admission. Never infer a version from a rollout ID."""
     if type(value) not in (int, str) or not str(value).isascii() or not str(value).isdigit():
-        raise ValueError(f"Unknown or invalid {source} weight version {value!r} with --max-rollout-staleness")
+        raise ValueError(f"Unknown or invalid {source} weight version {value!r}")
     return int(value)
 
 

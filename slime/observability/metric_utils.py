@@ -44,6 +44,43 @@ def compute_pass_rate(
     return log_dict
 
 
+def training_pass_rates(groups, group_size, *, selected=None):
+    """One verdict per attempt, equally weighted prompt slots, independent of row order."""
+    counts = []
+    missing = partial = 0
+    for attempts in groups.values():
+        rows = [a for a in attempts if selected is None or a.positions[0] in selected]
+        if not rows:
+            continue
+        valid = [a.outcome for a in rows if a.outcome is not None]
+        missing += len(rows) - len(valid)
+        partial += sum(0 < value < 1 for value in valid)
+        counts.append((len(valid), valid.count(1.0), rows[0].question))
+    sizes = [n for n, _, _ in counts]
+    result = {
+        "slots": len(counts),
+        "scored_attempts": sum(sizes),
+        "missing_verdicts": missing,
+        "partial_scores": partial,
+        "min_scored_per_slot": min(sizes, default=0),
+    }
+    ks = {2**i for i in range(group_size.bit_length())} | {group_size}
+    for k in sorted(ks):
+        eligible = [(n, c, q) for n, c, q in counts if n >= k]
+        result[f"coverage@{k}"] = len(eligible) / len(counts) if counts else 0.0
+        if not eligible:
+            continue
+        n, c, questions = zip(*eligible, strict=True)
+        values = _estimate_pass_at_k(n, c, k)
+        result[f"pass@{k}"] = float(values.mean())
+        if all(isinstance(q, (str, int)) for q in questions):
+            by_question = {}
+            for q, value in zip(questions, values, strict=True):
+                by_question.setdefault(q, []).append(value)
+            result[f"question_pass@{k}"] = float(np.mean([np.mean(v) for v in by_question.values()]))
+    return result
+
+
 def _estimate_pass_at_k(num_samples, num_correct, k):
     """
     Estimates pass@k of each problem and returns them in an array.

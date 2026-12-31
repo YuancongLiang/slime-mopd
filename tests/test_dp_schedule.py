@@ -295,6 +295,9 @@ def test_trims_trailing_rollouts_that_dont_fill_a_step():
     total_lengths = [3] * 8
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
     tp = make_tp(dp_size=1)
+    with pytest.raises(ValueError, match="would drop 1 of 5"):
+        build_dp_schedule(args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices)
+    args.allow_rollout_tail_drop = True
 
     partitions, mbi, nmb, gbs_per_step = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices

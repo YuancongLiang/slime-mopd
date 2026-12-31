@@ -100,6 +100,10 @@ async def reward_func(args, sample, **kwargs):
                         raise ValueError("Teacher returned a mismatched request id")
                 deferred = int(response.status == 429)
     sample.metadata = sample.metadata or {}
+    if hasattr(sample, "reward") and sample.reward is None:
+        # When used as the RM, zero only satisfies the legacy numeric API.
+        # A teacher submission supplies no task verdict for pass@k.
+        sample.metadata["reward_valid"] = False
     sample.metadata.setdefault("opd_metrics", {}).update(
         metrics, teacher_submit_s=time.perf_counter() - started, teacher_deferred=deferred
     )

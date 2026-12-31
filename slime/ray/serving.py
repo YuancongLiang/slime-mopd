@@ -234,6 +234,11 @@ class ServingCluster:
             server.engine_parallel_configs,
         )
 
+    def sync_policy_snapshot(self, version):
+        from slime.utils.sync_policy import engine_snapshot
+
+        return engine_snapshot(self.servers, version, self.args.rollout_health_check_timeout)
+
     def get_weight_version(self, *, allow_inconsistent=False):
         server = self._updatable_server()
         engines = [engine for engine in server.engines if engine is not None] if server else []

@@ -20,6 +20,7 @@ from slime.observability.rollout_data_utils import (
 from slime.observability.rollout_metrics import log_eval_rollout_data, log_rollout_data
 from slime.rollout.base_types import RolloutFnTrainOutput, call_rollout_fn
 from slime.rollout.sample_hooks import set_current_rollout_id
+from slime.utils import sync_policy
 from slime.utils.cleanup import Cleanup
 from slime.utils.http_utils import init_http_client
 from slime.utils.misc import load_function
@@ -208,7 +209,7 @@ class RolloutManager:
         # parallelism and memory limits still come from the new attempt.
         weight_version = getattr(args, "update_weight_start_version", 0)
         if deployment.reused:
-            if staleness_enabled(args):
+            if staleness_enabled(args) or sync_policy.enabled(args):
                 weight_version = check_version_floor(ray.get(self.serving.get_weight_version.remote()), weight_version)
             else:
                 weight_version = ray.get(self.serving.get_weight_version.remote(allow_inconsistent=True)) or 0
@@ -262,8 +263,29 @@ class RolloutManager:
             return state_dict()
         return None
 
-    def weights_published(self):
+    def _policy_snapshot(self, version):
+        if self.serving is not None:
+            return ray.get(self.serving.sync_policy_snapshot.remote(version))
+        return sync_policy.engine_snapshot(self.servers, version, self.args.rollout_health_check_timeout)
+
+    def _check_sync_policy(self):
+        if self.weight_version is None or self._policy_snapshot(self.weight_version) != self._published_engines:
+            raise ValueError("Synchronous engine membership changed or no learner publication is active")
+
+    def checkpoint_policy_version(self):
+        self._check_sync_policy()
+        return self.weight_version
+
+    def weights_published(self, learner_version=None):
         producer = getattr(self.data_source, "consumers", {}).get("fully_async")
+        if sync_policy.enabled(self.args):
+            current = require_version(learner_version, source="learner")
+            floor = max(self.training_weight_version, self.weight_version or 0)
+            if current != floor + 1:
+                raise ValueError(f"Duplicate, regressing or missing learner publication: {floor} -> {current}")
+            self._published_engines = self._policy_snapshot(current)
+            self.args.sync_student_urls = tuple(url.rstrip("/") + "/generate" for url, _ in self._published_engines)
+            self.weight_version = self.args.rollout_weight_version = current
         if staleness_enabled(self.args):
             # Called only after all learner ranks (including disk reload)
             # succeeded, before starting or resuming rollout admission.
@@ -391,16 +413,23 @@ class RolloutManager:
         # eligible for this internal-engine test.
         if self.serving is not None and self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
             self.servers = ray.get(self.serving.try_ci_fault_injection.remote())
+        if sync_policy.enabled(self.args):
+            self._check_sync_policy()
         result = self._generate(rollout_id, start_time)
         if self.serving is not None:
             # Refresh the local snapshot before offload/pause can target a dead
             # actor. Replacement engines are created only before weight update.
             self.servers = ray.get(self.serving.finish_rollout.remote())
+        if sync_policy.enabled(self.args):
+            self._check_sync_policy()
         return result
 
     def _generate(self, rollout_id, start_time):
         if self.recovery is not None and rollout_id in self.recovery.batches:
             batch = self.recovery.batches[rollout_id]
+            if sync_policy.enabled(self.args):
+                raw = self.recovery.load_raw(rollout_id)
+                sync_policy.validate_histories([s.weight_versions for s in raw], self.weight_version, len(raw))
             if staleness_enabled(self.args):
                 # A retained trainer batch has already committed its selection.
                 # Replacing just one group would invalidate checkpoint replay.
@@ -431,6 +460,10 @@ class RolloutManager:
                 self.batch_builder.raw_ref = batch.raw
         else:
             data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+            if sync_policy.enabled(self.args):
+                self._check_sync_policy()
+                sync_policy.validate_histories([s.weight_versions for s in data], self.weight_version, len(data))
+                metrics = {**(metrics or {}), "rollout/sync/version": self.weight_version}
             if self.args.load_debug_rollout_data and getattr(self.args, "use_opd", False) and (
                 self.args.opd_objective == "full_vocab_reverse_kl" or self.args.opd_refresh_replay_targets
             ):

@@ -12,12 +12,34 @@ from slime.utils.ppo_utils import compute_policy_loss
 NUM_GPUS = 0
 
 
+@pytest.mark.parametrize("start_wide", [False, True], ids=["narrow-wide-narrow", "wide-narrow-wide"])
+def test_policy_loss_uses_current_clip_bounds_for_forward_and_backward(start_wide):
+    narrow, wide = (0.0003, 0.0004), (0.2, 0.28)
+    bands = (wide, narrow, wide) if start_wide else (narrow, wide, narrow)
+    # Keep the input shapes and values identical so only the clip bounds change.
+    ratios = torch.tensor([0.5, 0.9, 1.0, 1.15, 1.5] * 3)
+    advantages = torch.tensor([-1.0, 0.0, 1.0]).repeat_interleave(5)
+    for low, high in bands:
+        ppo_kl = (-ratios.log()).requires_grad_()
+        losses, mask = compute_policy_loss(ppo_kl, advantages, low, high, eps_clip_c=None)
+        (grad,) = torch.autograd.grad(losses.sum(), ppo_kl)
+
+        # Only one side of the interval can clip for each advantage sign.
+        below = (advantages < 0) & (ratios < 1 - low)
+        above = (advantages > 0) & (ratios > 1 + high)
+        effective = torch.where(below, 1 - low, torch.where(above, 1 + high, ratios))
+        expected_grad = torch.where(below | above, 0.0, ratios * advantages)
+        torch.testing.assert_close(mask, (below | above).float())
+        torch.testing.assert_close(losses, -effective * advantages)
+        torch.testing.assert_close(grad, expected_grad)
+
+
 def test_compute_policy_loss_applies_dual_clip_to_negative_advantages():
     ratios = torch.tensor([2.0, 2.0, 0.5])
-    ppo_kl = -ratios.log()
+    ppo_kl = (-ratios.log()).requires_grad_()
     advantages = torch.tensor([2.0, -2.0, 2.0])
 
-    losses, _ = compute_policy_loss(
+    losses, mask = compute_policy_loss(
         ppo_kl,
         advantages,
         eps_clip=0.2,
@@ -25,7 +47,35 @@ def test_compute_policy_loss_applies_dual_clip_to_negative_advantages():
         eps_clip_c=1.5,
     )
 
+    (grad,) = torch.autograd.grad(losses.sum(), ppo_kl)
     torch.testing.assert_close(losses, torch.tensor([-2.4, 3.0, -1.0]))
+    torch.testing.assert_close(mask, torch.tensor([1.0, 0.0, 0.0]))
+    torch.testing.assert_close(grad, torch.tensor([0.0, 0.0, 1.0]))
+
+
+def test_clip_stats_count_actions_and_both_directions_without_averaging_batches(monkeypatch):
+    from slime.observability.train_metric_utils import reduce_train_step_metrics
+    from slime.utils.ppo_utils import ppo_clip_counts
+
+    ratios = torch.tensor([0.7, 1.6, 0.7, 1.6, 1.6, 1.0])
+    adv = torch.tensor([1, 1, -1, -1, 0, -1])
+    counts = ppo_clip_counts(-ratios.log(), adv, 0.2, 0.28, 1.5, torch.sum)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **kw: None)
+    values = torch.stack([torch.tensor(0), *counts.values()])
+    result = reduce_train_step_metrics(
+        [{"keys": list(counts), "values": values}],
+        calculate_per_token_loss=False,
+        step_global_batch_size=2,
+        cp_size=2,
+        dp_with_cp_group=None,
+    )
+    assert result["ppo_clip/positive"] == 2
+    assert result["ppo_clip/negative"] == 3
+    assert result["ppo_clip/zero"] == 1
+    assert result["ppo_clip/outside_rate"] == 5 / 6
+    assert result["ppo_clip/cut_rate"] == 0.5
+    assert result["ppo_clip/positive_cut_rate"] == 0.5
+    assert result["ppo_clip/negative_cut_rate"] == 2 / 3
 
 
 def test_policy_loss_function_forwards_eps_clip_c():

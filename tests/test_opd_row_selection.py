@@ -271,7 +271,9 @@ def test_rollout_submits_selected_rows_and_skips_masked(rollout_teacher):
     service, endpoint = rollout_teacher
     args = rollout_args(endpoint)
     sample = rollout_sample([0, 1, 1, 0])
+    sample.reward = None
     assert asyncio.run(reward_func(args, sample)) == 0.0
+    assert sample.metadata["reward_valid"] is False
     sent = service.submissions[-1]
     assert sent["rows"] == [[1, 3]] and sample.opd_target["rows"] == [[1, 3]]
     assert sent["request_id"] == sample.opd_target["request_id"] == request_id("a", "v1", sample.tokens, 4, [[1, 3]])

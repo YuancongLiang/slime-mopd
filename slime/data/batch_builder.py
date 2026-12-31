@@ -9,19 +9,23 @@ without calling hooks again or rewriting tensors.
 
 import json
 import logging
+import math
 from pathlib import Path
 
 import ray
 import torch
 
+from slime.data.attempts import admit_attempts, validate_gspo_segments
 from slime.data.tensor import TensorRef
 from slime.data.transport import DiskPayloadRef, TrainBatchRef, pack_rollout_payload
+from slime.observability.metric_utils import training_pass_rates
 from slime.observability.rollout_data_utils import (
     tensorize_rollout_data_for_training,
     validate_rollout_routed_experts_for_replay,
 )
 from slime.rollout.base_types import iter_samples
 from slime.rollout.retry import invalid_reason
+from slime.utils import sync_policy
 from slime.utils.data import get_source
 from slime.utils.dp_schedule import build_dp_schedule
 from slime.utils.misc import Box, load_function
@@ -66,6 +70,11 @@ class BatchBuilder:
                 "custom_reward_post_process_path",
                 "custom_convert_samples_to_train_data_path",
                 "advantage_estimator",
+                "gspo_ratio_scope",
+                "allow_partial_rollout_groups",
+                "allow_rollout_tail_drop",
+                "log_passrate",
+                "sync_policy_binding",
                 "rewards_normalization",
                 "grpo_std_normalization",
                 "reward_key",
@@ -221,6 +230,16 @@ class BatchBuilder:
         if self.custom_reward_post_process_func is not None:
             return self.custom_reward_post_process_func(self.args, samples)
 
+        if getattr(self.args, "opd_objective", None) == "full_vocab_reverse_kl":
+            # A missing side-channel verdict must not change the distillation mask.
+            # These numeric transport fields are never used as policy advantages.
+            raw_rewards = [
+                sample.get_reward_value(self.args)
+                if sample.reward is not None and (sample.metadata or {}).get("reward_valid", True)
+                else 0.0
+                for sample in samples
+            ]
+            return raw_rewards, raw_rewards
         raw_rewards = [sample.get_reward_value(self.args) for sample in samples]
         if (
             self.args.advantage_estimator in ["grpo", "gspo", "cispo", "reinforce_plus_plus_baseline"]
@@ -272,29 +291,43 @@ class BatchBuilder:
         """
         # Custom generators, replay and batch hooks can bypass group admission.
         # Fail closed before any reward hook or conversion can normalize a placeholder.
-        for sample in iter_samples(samples):
+        flat = list(iter_samples(samples))
+        for sample in flat:
             if reason := invalid_reason(sample, getattr(self.args, "reward_key", None)):
                 raise ValueError(
                     f"invalid_rollout_before_normalization: group={sample.group_index} sample={sample.index} "
                     f"reason={reason} evidence={(sample.metadata or {}).get('rollout_record')}"
                 )
+        rollout_ids, groups = admit_attempts(self.args, flat)
+        if sync_policy.enabled(self.args):
+            sync_policy.validate_histories([s.weight_versions for s in flat], self.args.rollout_weight_version, len(flat))
+        passrate = None
+        if getattr(self.args, "log_passrate", False):
+            selected = None
+            if getattr(self.args, "allow_rollout_tail_drop", False):
+                order = list(dict.fromkeys(rollout_ids))
+                end = len(order) // self.args.global_batch_size * self.args.global_batch_size
+                keep = set(order[:end])
+                selected = {i for i, rid in enumerate(rollout_ids) if rid in keep}
+            passrate = training_pass_rates(groups, self.args.n_samples_per_prompt, selected=selected)
         if self.custom_convert_samples_to_train_data_func is not None:
-            return self.custom_convert_samples_to_train_data_func(self.args, samples)
+            data = self.custom_convert_samples_to_train_data_func(self.args, samples)
+            if passrate is not None:
+                data["passrate_metrics"] = passrate
+            return data
 
+        samples = flat
         raw_rewards, rewards = self._post_process_rewards(samples)
-
-        assert len(raw_rewards) == len(samples)
-        assert len(rewards) == len(samples)
-
-        rollout_ids = [sample.rollout_id if sample.rollout_id is not None else sample.index for sample in samples]
-        existed_rollout_id_values = set(rid for rid in rollout_ids if rid is not None)
-        tmp_id = 0
-        for i in range(len(rollout_ids)):
-            if rollout_ids[i] is None:
-                while tmp_id in existed_rollout_id_values:
-                    tmp_id += 1
-                rollout_ids[i] = tmp_id
-                existed_rollout_id_values.add(tmp_id)
+        for name, values in (("raw rewards", raw_rewards), ("training rewards", rewards)):
+            if len(values) != len(samples) or any(v is None or not math.isfinite(v) for v in values):
+                raise ValueError(f"Missing or non-finite {name} after reward processing")
+        if self.custom_reward_post_process_func is not None:
+            for attempts in groups.values():
+                for attempt in attempts:
+                    first = attempt.positions[0]
+                    if any(raw_rewards[i] != raw_rewards[first] or rewards[i] != rewards[first]
+                           for i in attempt.positions[1:]):
+                        raise ValueError(f"Reward hook returned inconsistent segments for rollout {rollout_ids[first]}")
 
         train_data = {
             "tokens": [sample.tokens for sample in samples],
@@ -307,6 +340,8 @@ class BatchBuilder:
             "sample_indices": [sample.index for sample in samples],
             "rollout_ids": rollout_ids,
         }
+        if passrate is not None:
+            train_data["passrate_metrics"] = passrate
 
         # loss mask
         # TODO: compress the loss mask
@@ -342,10 +377,14 @@ class BatchBuilder:
         # Overwrite raw_reward when available. Mixed-source batches may only
         # populate this field for a subset of samples (e.g. SWE but not code).
         if any(sample.metadata and "raw_reward" in sample.metadata for sample in samples):
-            train_data["raw_reward"] = [
-                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else sample.reward
-                for sample in samples
-            ]
+            raw = list(raw_rewards)
+            for attempts in groups.values():
+                for attempt in attempts:
+                    if attempt.outcome is not None:
+                        for i in attempt.positions:
+                            if "raw_reward" in (samples[i].metadata or {}):
+                                raw[i] = attempt.outcome
+            train_data["raw_reward"] = raw
 
         # For rollout buffer
         if samples[0].metadata and "round_number" in samples[0].metadata:
@@ -471,7 +510,7 @@ class BatchBuilder:
 
         interval = getattr(self.args, "routing_agreement_interval", 0)
         sampled = interval and self.rollout_id % interval == 0
-        if "opd_targets" in train_data or sampled:
+        if "opd_targets" in train_data or sampled or sync_policy.enabled(self.args):
             train_data["weight_versions"] = [sample.weight_versions for sample in samples]
         if sampled and dead_sample_indices and routing_replay_enabled:
             # The zero-filled fallback for uncaptured samples is ambiguous for top-1.
@@ -489,11 +528,17 @@ class BatchBuilder:
             # Scheduling needs lengths and rollout identity only. In particular,
             # replay must not read the full token or R3 payload on the manager.
             reference = data if isinstance(data, DiskPayloadRef) else self.publish_converted(data)
-            data = reference.load(selection={"total_lengths": None, "rollout_ids": None})
+            selection = {"total_lengths": None, "rollout_ids": None}
+            if sync_policy.enabled(self.args):
+                selection["weight_versions"] = None
+            data = reference.load(selection=selection)
         total_lengths = data.get("total_lengths")
         if total_lengths is None:
             total_lengths = [len(tokens) for tokens in data["tokens"]]
         data["total_lengths"] = total_lengths
+        validate_gspo_segments(self.args, data["rollout_ids"])
+        if sync_policy.enabled(self.args):
+            sync_policy.validate_histories(data.get("weight_versions"), self.args.rollout_weight_version, len(total_lengths))
         partitions, micro_batch_indices, num_microbatches, global_batch_sizes = build_dp_schedule(
             self.args,
             self.train_parallel_config,
@@ -550,7 +595,7 @@ class BatchBuilder:
                 selection = {key: partition for key in fields}
                 # Training's pass-rate and load metrics use the global arrays;
                 # all per-sample tensors are selected before storage reads.
-                selection.update(raw_reward=None, total_lengths=None)
+                selection.update(raw_reward=None, total_lengths=None, passrate_metrics=None)
                 value = TrainBatchRef(
                     reference.manifest,
                     reference.root,
@@ -562,7 +607,7 @@ class BatchBuilder:
                 )
             else:
                 value = {key: [data[key][index] for index in partition] for key in fields if key in data}
-                value.update({key: data[key] for key in ("raw_reward", "total_lengths") if key in data})
+                value.update({key: data[key] for key in ("raw_reward", "total_lengths", "passrate_metrics") if key in data})
                 value.update(schedule)
                 tensorize_rollout_data_for_training(value)
             if transport == "nixl":

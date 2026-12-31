@@ -29,9 +29,8 @@ Invariants guaranteed by :func:`build_dp_schedule` (asserted by the tests):
     ``<= max_tokens_per_gpu * cp_size`` tokens, with one exception — an
     individual sample larger than that cap lands alone in its own mbs (and
     that mbs is the only one allowed to exceed the cap);
-  - the union of per-rank sample indices equals the set of samples kept
-    after trimming trailing rollouts (every kept sample placed exactly
-    once);
+  - all physical rows are scheduled exactly once unless the caller
+    explicitly enables dropping the incomplete final step;
   - flattening ``micro_batch_indices`` for a rank yields
     ``range(num_samples_rank)`` (each rank's samples are tiled exactly
     once by its mbs schedule).
@@ -100,7 +99,7 @@ def build_dp_schedule(
         global_batch_size: number of rollouts (NOT training samples) per
             training step. Number of training steps =
             ``num_rollouts // global_batch_size``; trailing rollouts whose
-            samples don't fit are dropped.
+            samples don't fit are rejected unless allow_rollout_tail_drop is set.
         rollout_indices: rollout id for each sample (``samples[i].index``).
             Samples sharing the same id are kept together in one step.
 
@@ -109,6 +108,8 @@ def build_dp_schedule(
         ``global_batch_sizes[s]`` = rollout count for step s (constant
         ``global_batch_size`` for every step).
     """
+    if len(rollout_indices) != len(total_lengths) or global_batch_size <= 0:
+        raise ValueError("DP schedule requires a positive global batch size and one rollout ID per sample")
     dp_size = train_parallel_config["dp_size"]
     cp_size = train_parallel_config["cp_size"]
     vpp_size = train_parallel_config["vpp_size"]
@@ -132,11 +133,18 @@ def build_dp_schedule(
         rollout_id_to_samples.setdefault(rid, []).append(sample_pos)
     rollout_ids = list(rollout_id_to_samples.keys())
 
-    num_steps = len(rollout_ids) // global_batch_size
+    num_steps, tail = divmod(len(rollout_ids), global_batch_size)
     assert num_steps >= 1, (
         f"num_rollouts ({len(rollout_ids)}) < global_batch_size ({global_batch_size}); "
         f"need at least one rollout per step."
     )
+    if tail:
+        if not getattr(args, "allow_rollout_tail_drop", False):
+            raise ValueError(
+                f"DP schedule would drop {tail} of {len(rollout_ids)} trajectories with "
+                f"global_batch_size={global_batch_size}. Adjust the batch or explicitly allow rollout tail drop."
+            )
+        logger.warning("Dropping %d trailing trajectories from the last incomplete optimizer step", tail)
 
     partitions: list[list[int]] = [[] for _ in range(dp_size)]
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
@@ -212,6 +220,14 @@ def build_dp_schedule(
             sizes = [sum(step_lengths[i] for i in bin_) for bin_ in step_mbs]
             for rank_bins in rank_mbs_idx:
                 rank_bins.sort(key=sizes.__getitem__, reverse=True)
+
+        scheduled = [i for rank in rank_mbs_idx for mb in rank for i in step_mbs[mb]]
+        if (
+            any(len(rank) != num_mbs_per_rank for rank in rank_mbs_idx)
+            or len(scheduled) != len(sample_indices)
+            or set(scheduled) != set(range(len(sample_indices)))
+        ):
+            raise ValueError(f"DP step {step_i} does not cover every training segment exactly once")
 
         # 4. Build per-rank partitions (global sample indices) and micro_batch_indices
         # (local indices into partitions[r]).

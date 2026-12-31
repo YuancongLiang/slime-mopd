@@ -39,7 +39,7 @@ def manager(**overrides):
 def samples():
     result = []
     for i in range(2):
-        sample = Sample(index=i, tokens=[9])
+        sample = Sample(index=i, tokens=[9], reward=1.0)
         sample.append_response_tokens(args(), tokens=[3], log_probs=[-0.5], meta_info=meta())
         result.append(sample)
     return result
@@ -360,7 +360,7 @@ def test_exact_top_p_transport_and_microbatch(monkeypatch, tmp_path, transport):
     monkeypatch.setattr(rollout.ray, "put", lambda data, **kwargs: data)
     samples = []
     for i in range(2):
-        sample = Sample(index=i, tokens=[9])
+        sample = Sample(index=i, tokens=[9], reward=1.0)
         sample.append_response_tokens(
             mgr.args, tokens=[4, 2], log_probs=[float(np.log(0.7)), 0.0], meta_info=binary_top_p_meta()
         )

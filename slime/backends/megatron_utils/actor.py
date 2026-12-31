@@ -249,6 +249,12 @@ class MegatronTrainRayActor(TrainRayActor):
             mpu.get_data_parallel_rank(with_context_parallel=False),
             mpu.get_data_parallel_world_size(with_context_parallel=False),
         )
+        if getattr(self.args, "sync_policy_binding", False) and self.role == "actor":
+            from slime.utils.sync_policy import validate_histories
+
+            validate_histories(
+                rollout_data.get("weight_versions"), self.weight_updater.weight_version, len(rollout_data["tokens"])
+            )
         # TODO: this is ugly, move to somewhere else?
         # move tokens to GPU in advance
         device = accelerator.current_device()
@@ -723,7 +729,7 @@ class MegatronTrainRayActor(TrainRayActor):
         return published_version(self)
 
     @timer
-    def update_weights(self) -> None:
+    def update_weights(self) -> int | None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
 
@@ -783,6 +789,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
         elif self.args.offload_train:
             destroy_process_groups()
+        return self.weight_updater.weight_version
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = (

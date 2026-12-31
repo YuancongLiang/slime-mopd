@@ -117,6 +117,12 @@ def test_mismatch_metrics_leave_policy_loss_and_gradient_unchanged(path, use_rol
         return loss, torch.autograd.grad(loss, leaf)[0], reported
 
     base_loss, base_grad, base_reported = run()
+    audited_loss, audited_grad, audit = run(log_ppo_clip_stats=True)
+    torch.testing.assert_close(audited_loss, base_loss, rtol=0, atol=0)
+    torch.testing.assert_close(audited_grad, base_grad, rtol=0, atol=0)
+    assert "ppo_clip/positive" not in base_reported
+    assert audit["ppo_clip/positive"] == audit["ppo_clip/negative"] == 2
+    assert audit["ppo_clip/zero"] == 0
     loss, grad, reported = run(get_mismatch_metrics=True, custom_tis_function_path=path)
     tis_loss, _, _ = run(get_mismatch_metrics=True, custom_tis_function_path=path, use_tis=True)
 

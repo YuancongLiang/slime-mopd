@@ -15,6 +15,7 @@ import numpy as np
 from tqdm import tqdm
 
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle, get_live_router_workers
+from slime.data.attempts import record_segment_count
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_function, trace_span
 from slime.rollout.agentic import prepare_memory
@@ -350,12 +351,19 @@ async def generate_and_rm(
             else:
                 generate_call = generate_func(args, sample, sampling_params)
 
-            tracked = current_generation.get() is not None and custom_func_path is not None
+            sync_capture = custom_func_path is not None and getattr(args, "sync_policy_binding", False)
+            tracked = custom_func_path is not None and (current_generation.get() is not None or sync_capture)
             if tracked:
                 from slime.rollout.sglang_progress import request_histories, restore_generation_versions
 
                 histories = []
                 binding = request_histories.set(histories)
+                if sync_capture:
+                    from slime.utils.http_utils import sync_student_requests
+
+                    urls = {get_model_url(args, getattr(args, "model_name", None))}
+                    urls.update(getattr(args, "sync_student_urls", ()))
+                    sync_token = sync_student_requests.set((urls, histories))
             try:
                 if getattr(generate_func, "abort_mode", None) == "request":
                     sample = await _run_request_abortable_generate(state, sample, generate_call)
@@ -364,11 +372,15 @@ async def generate_and_rm(
             finally:
                 if tracked:
                     request_histories.reset(binding)
+                    if sync_capture:
+                        sync_student_requests.reset(sync_token)
             if tracked and histories:
                 restore_generation_versions(sample, histories)
     finally:
         state.semaphore.release()
 
+    if not evaluation:
+        record_segment_count(sample)
     sample = inherit_queue_context(queue_input, sample)
     sample = await apply_rollout_sample_hooks(args, sample, evaluation=evaluation)
     sample = inherit_queue_context(queue_input, sample)

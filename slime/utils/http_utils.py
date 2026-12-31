@@ -13,6 +13,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 current_generation = ContextVar("rollout_generation", default=None)
+sync_student_requests = ContextVar("sync_student_requests", default=None)
 
 SLIME_HOST_IP_ENV = "SLIME_HOST_IP"
 
@@ -349,6 +350,21 @@ def _init_ray_distributed_post(args):
 
 
 async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
+    output = await _dispatch_post(url, payload, max_retries, headers, timeout, score_centering_top_k)
+    # A custom adapter can merge multiple requests into one sample and retain
+    # only its final version. Capture every student reply before that merge.
+    capture = sync_student_requests.get()
+    if capture is not None and url in capture[0]:
+        from slime.utils.staleness import generation_versions
+
+        meta = output["meta_info"]
+        count = len(meta.get("output_token_logprobs") or []) or meta.get("completion_tokens", 0)
+        if count:
+            capture[1].append(generation_versions(meta, count))
+    return output
+
+
+async def _dispatch_post(url, payload, max_retries, headers, timeout, score_centering_top_k):
     progress = current_generation.get()
     if (
         progress is not None and url.endswith("/generate") and isinstance(payload, dict)

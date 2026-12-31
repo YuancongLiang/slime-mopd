@@ -201,7 +201,14 @@ class RayTrainGroup:
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
         disk = self._full_disk_weight_update_enabled()
-        ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+        versions = ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+        publication = None
+        if getattr(self.args, "sync_policy_binding", False):
+            from slime.utils.sync_policy import learner_publication
+
+            publication = learner_publication(versions)
+            if disk and publication != self._disk_weight_version + 1:
+                raise ValueError("Disk reload does not match the learner publication")
         if disk:
             self._disk_weight_version += 1
             disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{self._disk_weight_version:06d}"
@@ -212,7 +219,8 @@ class RayTrainGroup:
         # On startup and recovery this must precede training_ready, and on
         # later publications it must precede resuming generation or evaluation.
         if self.role == "actor" and self._rollout_manager is not None:
-            ray.get(self._rollout_manager.weights_published.remote())
+            notify = self._rollout_manager.weights_published
+            ray.get(notify.remote(publication) if publication is not None else notify.remote())
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])

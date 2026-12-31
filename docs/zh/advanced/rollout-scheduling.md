@@ -11,6 +11,53 @@
 
 独立训推 GPU 使生成与训练可以重叠。Fully async 在权重发布前后仍需暂停接收新任务、协调进行中的工作，并没有消除所有同步点。straw 也可以搭配同步训练。
 
+## 训练批次的完整性
+
+同一题可以占多个题位。训练用 `Sample.group_index` 标识题位，用批内唯一的
+`Sample.rollout_id` 标识一次尝试，后者缺省时沿用 `Sample.index`。
+一次尝试可以有多段训练数据。段在 batch 内可以乱序，也可以分给不同 DP rank。
+
+- 自定义生成器若返回带 `metadata.generation_segment` 的列表，Slime 会在样本钩子前记录
+  `episode_segments`。直接提交扁平数据时请同时提供这两个整数，段号从 0 连续到总段数减一。
+  旧接口没有这些字段时仍可用，框架无法凭空识别末段缺失。
+- 奖励钩子和自定义转换前先校验身份、终态、判分、掩码和动作 logprob。
+  正常截断和 0 分都可以训练。训练故障应通过 `rollout_error` 或失败状态报告。
+  外部判分可以提供 `score_rollout_id`，以及可选的 `score_receipts` 列表。
+  每条回执须包含 `rollout_id`、`slot`、`valid=true` 和原始 `score`，并匹配样本声明的
+  `run_id`、`sample_id`、`attempt` 和 `request_id`。相同回执可以重达，冲突会中止批次。
+  生成器应保留冲突回执供校验，按轨迹 ID 直接覆盖字典会丢失证据。
+- 默认每个有组标识的 RL 题位需要 K 次完整尝试。显式启用 `--allow-partial-rollout-groups`
+  后，组内奖励归一化按实际尝试数计算，缺段仍会报错。DP 按完整轨迹数划分优化器步，
+  尾批无法整除时默认报错。`--allow-rollout-tail-drop` 可显式恢复旧的丢尾行为。
+- GRPO 按轨迹共享有效动作数作为损失分母。GSPO 默认要求每条轨迹只有一个训练序列。
+  如需沿用旧的逐段几何平均比率，显式指定 `--gspo-ratio-scope segment`。
+  不同段各算一次比率可能改变裁剪方向和梯度。
+- `--log-passrate` 在 DP 切分前按题位统计完整尝试。优先使用 `metadata.raw_reward`，
+  缺省时使用塑形前的原始任务分。仅满分 1 计通过，部分分单列。
+  题位有 n 次有效判分、c 次成功时，pass@k 为 $1-\binom{n-c}{k}/\binom{n}{k}$。
+  仅对 $n\ge k$ 的题位求均值，同时报告 `coverage@k`、`missing_verdicts` 和
+  `min_scored_per_slot`。全部题位都提供 `sample_id` 时另报题目等权的 `question_pass@k`。
+  全词表 MOPD 的教师占位分不计入 pass@k。
+- `--log-ppo-clip-stats` 按动作 token 统计正、负、零优势数量及越界率
+  `ppo_clip/outside_rate`。实际裁剪率 `ppo_clip/cut_rate` 计正优势上界、负优势下界
+  及启用 dual clip 时的负优势上限。计数在 TIS 前采集，沿 DP 和 CP 汇总后再相除。
+
+## 同步 RL 的版本核验
+
+在线同步 RL 可显式开启 `--sync-policy-binding`。每次发布需获得所有 learner rank 一致的版本，
+再核对唯一可更新模型的所有引擎、端点和版本。在生成前后、训练入批前检查引擎集合及每段
+`weight_versions`。一次发布推进一个版本，与 rollout 编号和一次 batch 内的优化器步数独立。
+自定义后端须回传每次生成实际使用的版本，不能从训练步号推算。
+
+该模式要求完整在线采样，不与 partial、fully async 或离线回放组合。全词表 MOPD 仍使用
+自己的 `opd.sync_policy_binding`。严格恢复时，Straw 使用联合提交记录，普通数据源使用
+`rollout/sync_policy_<rollout_id>.json`，其中记录发布版本、模型文件大小、关键元数据
+和数据游标摘要。保存会等待模型写入完成。需要完整恢复时保留优化器和 RNG，并使用同一输入配置。
+两种存储都校验输入、组批和优化器的关键启动参数。切换数据源、改动学习率或改变
+Adam 状态重置选项时会列出不匹配的字段并阻止续训。检查依据是启动配置及保存清单，
+不覆盖数据文件被原位替换、同大小张量分片被篡改等情况。
+旧存档缺少核验记录、游标损坏或待回放批次来自旧版本时，严格模式会拒绝继续。
+
 (partial)=
 ## Partial rollout 保存了什么？
 

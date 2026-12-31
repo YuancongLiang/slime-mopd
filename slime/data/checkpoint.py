@@ -16,6 +16,134 @@ if TYPE_CHECKING:
     from straw.protocol import RecordSetRef
 
 
+def _sync_configuration(args):
+    """Bind exact continuation to input and optimizer options before Megatron derives defaults."""
+    keys = (
+        "rollout_batch_size",
+        "global_batch_size",
+        "num_steps_per_rollout",
+        "advantage_estimator",
+        "gspo_ratio_scope",
+        "reward_key",
+        "custom_reward_post_process_path",
+        "custom_convert_samples_to_train_data_path",
+        "optimizer",
+        "use_stateless_adam",
+        "reset_optimizer_states",
+        "adam_beta1",
+        "adam_beta2",
+        "adam_eps",
+        "weight_decay",
+        "lr",
+        "min_lr",
+        "lr_decay_style",
+        "lr_decay_iters",
+        "lr_warmup_iters",
+        "lr_warmup_fraction",
+        "override_opt_param_scheduler",
+        "use_checkpoint_opt_param_scheduler",
+        "use_precision_aware_optimizer",
+        "exp_avg_dtype",
+        "exp_avg_sq_dtype",
+    )
+    values = {**_initial_configuration(args), **{key: getattr(args, key, None) for key in keys}}
+    # Normalize dtype objects, paths and sequences exactly as the manifest will store them.
+    return json.loads(json.dumps(values, default=str))
+
+
+def _verify_sync_configuration(args, state):
+    saved = state.get("sync_configuration")
+    current = args._sync_resume_configuration
+    if not isinstance(saved, dict):
+        raise ValueError("Missing synchronous training configuration")
+    changed = sorted(
+        key
+        for key in current.keys() | saved.keys()
+        if key not in current or key not in saved or current[key] != saved[key]
+    )
+    if changed:
+        raise ValueError(f"Synchronous restart changes training configuration: {', '.join(changed)}")
+
+
+def _sync_checkpoint_files(root, step):
+    """Bind the publication to the model shards and the exact data-source cursor."""
+    directory = root / f"iter_{step:07d}"
+    payloads = [p for p in directory.rglob("*") if p.is_file()]
+    if not payloads:
+        raise ValueError(f"Missing synchronous model checkpoint {directory}")
+    payloads.append(root / "rollout" / f"global_dataset_state_dict_{step}.pt")
+    files = {}
+    for path in payloads:
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"Missing or unsafe synchronous checkpoint component {path}")
+        entry = {"size": path.stat().st_size}
+        if path.name in (".metadata", "common.pt", "opt_param_scheduler.pt") or path.parent == root / "rollout":
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            entry["sha256"] = digest.hexdigest()
+        files[str(path.relative_to(root))] = entry
+    return files
+
+
+def _save_sync_boundary(args, step, version):
+    from slime.utils.staleness import require_version
+
+    root = Path(args.save).resolve()
+    manifest = {
+        "schema": 1,
+        "rollout_id": step,
+        "weight_version": require_version(version, source="checkpoint"),
+        "sync_configuration": getattr(args, "_sync_resume_configuration", None) or _sync_configuration(args),
+        "files": _sync_checkpoint_files(root, step),
+        "resumable": not args.no_save_rng and (not args.no_save_optim or getattr(args, "use_stateless_adam", False)),
+    }
+    path = root / "rollout" / f"sync_policy_{step}.json"
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x") as stream:
+            json.dump(manifest, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _restore_sync_boundary(args):
+    from slime.utils.staleness import require_version
+
+    if not getattr(args, "load", None) or getattr(args, "finetune", False):
+        return
+    root = Path(args.load).resolve()
+    tracker = root / "latest_checkpointed_iteration.txt"
+    if not tracker.is_file():
+        if getattr(args, "ckpt_step", None) is not None or any((root / "rollout").glob("sync_policy_*.json")):
+            raise ValueError(f"Missing synchronous checkpoint tracker under {root}")
+        return
+    step = getattr(args, "ckpt_step", None)
+    if step is None:
+        step = int(tracker.read_text().strip())
+    path = root / "rollout" / f"sync_policy_{step}.json"
+    if not path.is_file():
+        raise ValueError(f"No verified synchronous publication boundary for step {step}: {path}")
+    state = json.loads(path.read_text())
+    _verify_sync_configuration(args, state)
+    if (
+        state.get("schema") != 1
+        or state.get("rollout_id") != step
+        or not state.get("resumable")
+        or getattr(args, "no_load_rng", False)
+        or (getattr(args, "no_load_optim", False) and not getattr(args, "use_stateless_adam", False))
+        or state.get("files") != _sync_checkpoint_files(root, step)
+        or getattr(args, "start_rollout_id", None) not in (None, step + 1)
+    ):
+        raise ValueError(f"Inconsistent synchronous checkpoint or cursor at step {step}")
+    args.update_weight_start_version = require_version(state.get("weight_version"), source="checkpoint")
+    args.ckpt_step, args.start_rollout_id = step, step + 1
+
+
 @dataclass(frozen=True)
 class RestorePlan:
     """Startup decisions, separate from CLI configuration and live queue state."""
@@ -49,9 +177,10 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
         and not args.debug_rollout_only
     )
     recoverable = training_recovery_enabled(args)
+    bound = actor_trains and getattr(args, "sync_policy_binding", False)
     # A recovery boundary must wait for async model writes to finish before it
     # can declare earlier batches safe to discard.
-    force_sync = straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
+    force_sync = bound or straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
     if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
         force_sync = True
     if straw_checkpoint and (Path(args.save) / "rollout" / f"committed_{rollout_id}.json").exists():
@@ -61,12 +190,16 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     if args.use_critic:
         critic_model.save_model(rollout_id, force_sync=force_sync)
     ray.get(rollout_manager.save.remote(rollout_id))
+    if bound:
+        version = ray.get(rollout_manager.checkpoint_policy_version.remote())
+        if not straw_checkpoint:
+            _save_sync_boundary(args, rollout_id, version)
     if straw_checkpoint:
         # Failed saves raise above; publish only after all saves return.
         model_args = [actor_model.args]
         if args.use_critic:
             model_args.append(critic_model.args)
-        weight_version = ray.get(rollout_manager.get_weight_version.remote())
+        weight_version = version if bound else ray.get(rollout_manager.get_weight_version.remote())
         commit_checkpoint(args, rollout_id, model_args=model_args, weight_version=weight_version)
     if actor_trains and recoverable:
         # Notify recovery last. Any model, rollout, or joint-commit failure above
@@ -84,6 +217,10 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
 
     root = Path(args.save).resolve()
     path = root / "rollout" / f"committed_{rollout_id}.json"
+    if getattr(args, "sync_policy_binding", False):
+        from slime.utils.staleness import require_version
+
+        weight_version = require_version(weight_version, source="checkpoint")
     if path.exists():
         raise FileExistsError(f"Committed checkpoints are immutable: {path}")
     files = {}
@@ -107,7 +244,9 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
             with item.open("rb") as stream:
                 os.fsync(stream.fileno())
                 entry = {"size": os.fstat(stream.fileno()).st_size}
-                if item.name.endswith(".json") or item.name == ".metadata":
+                if item.name.endswith(".json") or item.name == ".metadata" or (
+                    getattr(args, "sync_policy_binding", False) and item.name in ("common.pt", "opt_param_scheduler.pt")
+                ):
                     entry["sha256"] = hashlib.sha256(stream.read()).hexdigest()
             files[str(item.relative_to(root))] = entry
         for directory in sorted(
@@ -129,6 +268,12 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
             "size": item.stat().st_size,
             "sha256": hashlib.sha256(item.read_bytes()).hexdigest(),
         }
+    sync = {}
+    if getattr(args, "sync_policy_binding", False):
+        sync = {
+            "sync_policy_binding": True,
+            "sync_configuration": getattr(args, "_sync_resume_configuration", None) or _sync_configuration(args),
+        }
     write_report(
         path,
         {
@@ -136,6 +281,7 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
             "rollout_id": rollout_id,
             "files": files,
             "resumable": bool(resumable),
+            **sync,
             # Manual restarts publish an extra initial sync, so the serving
             # version can advance independently of the training rollout ID.
             "weight_version": rollout_id + 1 if weight_version is None else weight_version,
@@ -246,11 +392,18 @@ def resolve_checkpoint(args):
     """
     args = copy.deepcopy(args)
     mode, dataset_cursor = "new", None
+    if getattr(args, "sync_policy_binding", False):
+        args._sync_resume_configuration = _sync_configuration(args)
     if getattr(args, "rollout_data_transport", None) != "straw":
+        if getattr(args, "sync_policy_binding", False):
+            _restore_sync_boundary(args)
         return args, RestorePlan()
     if any(getattr(args, key, False) for key in ("debug_train_only", "debug_rollout_only", "load_debug_rollout_data")):
         return args, RestorePlan()
     if not getattr(args, "save", None):
+        if getattr(args, "sync_policy_binding", False) and getattr(args, "load", None):
+            if (Path(args.load) / "latest_checkpointed_iteration.txt").exists() or Path(args.load).is_file():
+                raise ValueError("Synchronous Straw checkpoint restoration needs a destination --save")
         return args, RestorePlan()
     save_root = Path(args.save).resolve()
     session_path = save_root / "rollout/session.json"
@@ -341,7 +494,13 @@ def resolve_checkpoint(args):
             )
         args.ckpt_step, args.start_rollout_id, args.load = step, step + 1, str(root)
         # Also seed the counter when an older model has no queue snapshot.
-        if getattr(args, "max_rollout_staleness", None) is not None and value is not None:
+        if getattr(args, "sync_policy_binding", False):
+            if not value or not value.get("sync_policy_binding") or not queue_snapshot:
+                raise ValueError("Synchronous RL requires a verified publication and complete Straw checkpoint")
+            _verify_sync_configuration(args, value)
+        if (
+            getattr(args, "max_rollout_staleness", None) is not None or getattr(args, "sync_policy_binding", False)
+        ) and value is not None:
             from slime.utils.staleness import require_version
 
             args.update_weight_start_version = require_version(value.get("weight_version"), source="checkpoint")
