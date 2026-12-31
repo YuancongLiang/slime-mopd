@@ -16,8 +16,18 @@ if TYPE_CHECKING:
     from straw.protocol import RecordSetRef
 
 
-def _sync_configuration(args):
-    """Bind exact continuation to input and optimizer options before Megatron derives defaults."""
+# Only scalar policy choices can be changed while retaining the source cursor,
+# model, optimizer, scheduler and RNG. Never waive a missing or unknown field.
+_SYNC_FORK_FIELDS = {
+    "eps_clip", "eps_clip_high", "eps_clip_c", "value_clip", "clip_grad",
+    "rollout_temperature", "rollout_top_p", "rollout_top_k",
+    "rewards_normalization", "grpo_std_normalization", "normalize_advantages",
+    "entropy_coef", "kl_loss_coef", "tis_clip", "tis_clip_low",
+}
+
+
+def _legacy_sync_configuration(args):
+    """The original binding, needed to verify old manifests during an explicit migration."""
     keys = (
         "rollout_batch_size",
         "global_batch_size",
@@ -58,18 +68,106 @@ def _sync_configuration(args):
     return json.loads(json.dumps(values, default=str))
 
 
+def _sync_configuration(args):
+    """Freeze policy, sampler, input and scheduler settings before Megatron mutates args."""
+    from slime.utils.ppo_utils import get_pg_loss_type
+
+    keys = _SYNC_FORK_FIELDS | {
+        "loss_type", "custom_loss_function_path", "calculate_per_token_loss",
+        "compute_advantages_and_returns", "custom_advantage_function_path",
+        "custom_pg_loss_reducer_function_path", "gamma", "lambd", "num_critic_only_steps",
+        "kl_coef", "kl_loss_type", "use_kl_loss", "use_unbiased_kl", "ref_update_interval", "ref_ckpt_step",
+        "use_rollout_logprobs", "use_rollout_routing_replay", "use_tis", "custom_tis_function_path",
+        "custom_megatron_before_log_prob_hook_path", "custom_megatron_before_train_step_hook_path",
+        "only_train_params_name_list", "freeze_params_name_list", "enable_mtp_training", "mtp_loss_scaling_factor",
+        "use_score_centering", "score_centering_top_k", "use_opsm", "opsm_delta",
+        "use_opd", "opd_objective", "opd_type", "opd_teacher_load", "opd_kl_coef",
+        "apply_chat_template_kwargs", "multimodal_keys", "data_source_path", "tokenizer_model", "tokenizer_type",
+        "rollout_max_prompt_len", "rollout_max_context_len", "rollout_max_response_len", "rollout_stop",
+        "rollout_stop_token_ids", "rollout_skip_special_tokens", "over_sampling_batch_size",
+        "dynamic_sampling_filter_path", "rollout_sample_hook_path", "rollout_sample_filter_path",
+        "rollout_all_samples_process_path", "sglang_enable_deterministic_inference",
+        "allow_partial_rollout_groups", "allow_rollout_tail_drop", "rm_type", "group_rm",
+        "seed", "num_rollout", "num_epoch", "lr_warmup_init", "lr_wsd_decay_iters",
+        "start_weight_decay", "end_weight_decay", "weight_decay_incr_style",
+    }
+    values = _legacy_sync_configuration(args)
+    values.update({key: getattr(args, key, None) for key in keys})
+    values.update(schema=2, pg_loss_type=get_pg_loss_type(args))
+    # Compare effective defaults, including those resolved after checkpoint selection.
+    if values["eps_clip_high"] is None:
+        values["eps_clip_high"] = values["eps_clip"]
+    if values["n_samples_per_prompt"] == 1:
+        values["grpo_std_normalization"] = False
+    if values["over_sampling_batch_size"] is None:
+        values["over_sampling_batch_size"] = values["rollout_batch_size"]
+    if values["rollout_max_prompt_len"] is None and values["rollout_max_context_len"] is not None:
+        values["rollout_max_prompt_len"] = values["rollout_max_context_len"] - 1
+
+    # A path alone does not detect an in-place replacement. Keep arbitrary
+    # plugin/role configuration contents out of the published manifest.
+    extras = {k: getattr(args, k) for k in getattr(args, "_sync_custom_keys", ()) if k not in values}
+    for name, obj in (("custom_config", extras), ("rm_url", getattr(args, "rm_url", None))):
+        encoded = json.dumps(obj, sort_keys=True, default=str, allow_nan=False).encode()
+        values[f"{name}_sha256"] = hashlib.sha256(encoded).hexdigest()
+    for name in ("prompt_data", "megatron_config_path", "opd_domain_config"):
+        path = getattr(args, name, None)
+        if path and name == "prompt_data":
+            from slime.utils.data import _parse_generalized_path
+
+            path, _ = _parse_generalized_path(str(path))
+        digest = None
+        if path and Path(path).is_file():
+            with open(path, "rb") as stream:
+                checksum = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+                    checksum.update(chunk)
+                digest = checksum.hexdigest()
+        values[f"{name}_sha256"] = digest
+    return json.loads(json.dumps(values, default=str, allow_nan=False))
+
+
+def _changed_fields(current, saved):
+    # Python compares True == 1, including inside chat template kwargs.
+    return sorted(
+        key
+        for key in current.keys() | saved.keys()
+        if key not in current
+        or key not in saved
+        or json.dumps(current[key], sort_keys=True) != json.dumps(saved[key], sort_keys=True)
+    )
+
+
 def _verify_sync_configuration(args, state):
     saved = state.get("sync_configuration")
     current = args._sync_resume_configuration
     if not isinstance(saved, dict):
         raise ValueError("Missing synchronous training configuration")
-    changed = sorted(
-        key
-        for key in current.keys() | saved.keys()
-        if key not in current or key not in saved or current[key] != saved[key]
-    )
-    if changed:
+    if "schema" not in saved:
+        if not getattr(args, "allow_legacy_sync_checkpoint", False):
+            raise ValueError(
+                "Legacy synchronous checkpoint lacks policy and sampling settings. "
+                "Audit the original launch arguments before using --allow-legacy-sync-checkpoint."
+            )
+        current = _legacy_sync_configuration(args)
+        logging.getLogger(__name__).warning("Migrating legacy synchronous checkpoint with unverified policy settings")
+        args._sync_resume_exception = {"legacy": True}
+    changed = _changed_fields(current, saved)
+    if not changed:
+        return
+    allowed = set(getattr(args, "sync_resume_allow_changes", None) or ())
+    if saved.get("schema") != 2 or not set(changed) <= allowed <= _SYNC_FORK_FIELDS or saved.keys() != current.keys():
         raise ValueError(f"Synchronous restart changes training configuration: {', '.join(changed)}")
+    changes = {k: {"from": saved[k], "to": current[k]} for k in changed}
+    logging.getLogger(__name__).warning("Starting a modified synchronous run with explicit changes %s", changes)
+    args._sync_resume_exception = {"changes": changes}
+
+
+def _sync_manifest_fields(args):
+    fields = {"sync_configuration": getattr(args, "_sync_resume_configuration", None) or _sync_configuration(args)}
+    if exception := getattr(args, "_sync_resume_exception", None):
+        fields["sync_resume_exception"] = exception
+    return fields
 
 
 def _sync_checkpoint_files(root, step):
@@ -105,7 +203,7 @@ def _save_sync_boundary(args, step, version):
         "schema": 1,
         "rollout_id": step,
         "weight_version": require_version(version, source="checkpoint"),
-        "sync_configuration": getattr(args, "_sync_resume_configuration", None) or _sync_configuration(args),
+        **_sync_manifest_fields(args),
         "files": _sync_checkpoint_files(root, step),
         "resumable": not args.no_save_rng and (not args.no_save_optim or getattr(args, "use_stateless_adam", False)),
     }
@@ -293,7 +391,7 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
     if getattr(args, "sync_policy_binding", False):
         sync = {
             "sync_policy_binding": True,
-            "sync_configuration": getattr(args, "_sync_resume_configuration", None) or _sync_configuration(args),
+            **_sync_manifest_fields(args),
         }
     write_report(
         path,
@@ -413,6 +511,16 @@ def resolve_checkpoint(args):
     """
     args = copy.deepcopy(args)
     mode, dataset_cursor = "new", None
+    allowed = set(getattr(args, "sync_resume_allow_changes", None) or ())
+    legacy = getattr(args, "allow_legacy_sync_checkpoint", False)
+    if allowed or legacy:
+        if not getattr(args, "sync_policy_binding", False) or getattr(args, "finetune", False):
+            raise ValueError("Synchronous resume options require --sync-policy-binding and a checkpoint restart")
+        if allowed - _SYNC_FORK_FIELDS or (allowed and legacy):
+            raise ValueError(
+                "Unsupported synchronous restart exception. Only named policy changes or legacy migration are allowed"
+            )
+    vars(args).pop("_sync_resume_exception", None)
     if getattr(args, "load", None):
         source = Path(args.load).resolve()
         if source.name.startswith("step_") and (source / "manifest.json").is_file():
@@ -459,6 +567,15 @@ def resolve_checkpoint(args):
         else:
             if previous["initial_configuration"] != _initial_configuration(args):
                 raise ValueError("Initial model/input configuration differs from the interrupted run")
+            bound = getattr(args, "sync_policy_binding", False)
+            if bound or "sync_configuration" in previous:
+                saved = previous.get("sync_configuration")
+                if not bound or not isinstance(saved, dict):
+                    raise ValueError("Missing synchronous training configuration in the Straw WAL or current run")
+                if changed := _changed_fields(args._sync_resume_configuration, saved):
+                    raise ValueError(
+                        f"Synchronous restart changes configuration in the Straw WAL: {', '.join(changed)}"
+                    )
             if args.rollout_data_dir is not None and Path(args.rollout_data_dir).resolve() != Path(previous["pool"]):
                 raise ValueError("Interrupted run requires its original straw pool")
             args.load, args.save = previous["initial_load"], str(save_root)
@@ -474,6 +591,7 @@ def resolve_checkpoint(args):
         "generation": uuid.uuid4().hex,
         "initial_load": getattr(args, "load", None),
         "initial_configuration": _initial_configuration(args),
+        **(_sync_manifest_fields(args) if getattr(args, "sync_policy_binding", False) else {}),
         "queue_id": previous["queue_id"] if previous else f"run:{uuid.uuid4().hex}",
     }
     if selected is not None:

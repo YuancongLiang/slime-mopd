@@ -2,6 +2,30 @@
 
 以下开关各自默认关闭。部署时先在少量样本上核对实际 K、优化器步数和学习率。
 
+## 同步 RL 的断点恢复
+
+启用 `--sync-policy-binding` 后，普通同步断点和 Straw 联合断点都会写入第 2 版 `sync_configuration`。恢复前检查模型与数据来源、采样、损失、奖励归一化、优化器和学习率计划等配置。自定义 YAML 在校验前生效。未指定 `--eps-clip-high` 时按 `--eps-clip` 的实际值比较。可读取的本地 prompt 文件按内容校验，包含行切片的数据路径也会校验原文件。插件源码、远端服务行为和模型目录内容仍需在部署时固定，配置检查本身无法保证逐位复现。
+
+* **精确续训**沿用原有训练配置。可以更改日志目录、发布位置和本次截止点 `--attempt-end-step`。如需提前结束，保留原有的 `--num-rollout` 学习率计划。
+* **主动调整策略**时显式列出允许变更的字段。例如 `--rollout-temperature 0.8 --sync-resume-allow-changes rollout_temperature`。如果上下裁剪界一起变化，需列出 `eps_clip eps_clip_high`。允许项还包括 `eps_clip_c`、`value_clip`、`clip_grad`、`rollout_top_p`、`rollout_top_k`、`rewards_normalization`、`grpo_std_normalization`、`normalize_advantages`、`entropy_coef`、`kl_loss_coef`、`tis_clip`、`tis_clip_low`。建议使用新的保存目录和实验名。日志及后续断点的 `sync_resume_exception` 记录实际变化。该选项无法放宽输入、模板、优化器、文件和版本校验。
+* **旧版同步断点**没有记录部分策略参数。核对原启动命令后，用 `--allow-legacy-sync-checkpoint` 显式迁移一次，仍需通过旧字段及完整性校验。下次保存写入新版配置。迁移和策略调整分开执行。首个断点之前若从 Straw 的预写日志恢复，必须有相同的同步配置，不能对已经生成的批次变更策略。
+
+以上选项针对通用同步 RL。全词表 MOPD 继续使用独立的 OPD 配置校验。
+
+## 调试回放与多段轨迹指标
+
+`--load-debug-rollout-data-subsample r` 对 `.pt` 和 `.straw.json` 使用相同规则。传入归档原有的 `--rollout-batch-size` 和 `--n-samples-per-prompt`。比例范围为 `0 < r ≤ 1`，选取 `max(1, floor(原题组数 × r))` 个完整题组，按首次出现顺序从两端取，奇数时开头多取一组。保留入选题组的所有尝试、片段及原始顺序。优先使用 `group_index`，其次使用元数据 `slot`。没有两者的旧归档要求每题连续出现 K 次尝试，按 `rollout_id` 或 `index` 识别同一次尝试。
+
+批次校验和按步数推算的 global batch 使用抽样后的题组数。原本一轮一步的整批配置也会等比例缩小。独立指定的小批次仍遵守整除、短步和 DP 对齐约束。抽样不能修复源数据本身缺失的片段。
+
+| 统计单位 | 主要指标 | 计算方式 |
+|---|---|---|
+| 尝试 | `rollout/attempt/count`、`error_cat/*`、`response_len/*`、`repetition_frac` | 每条轨迹权重相同。长度取已记录的整条输出长度或累计有效响应长度，任一段重复即计一次。评估已折叠的结果每次调用计一次 |
+| 尝试 | `rollout/staleness/*` | 取各段最旧版本，任一段历史缺失或无效时整次记为未知 |
+| 实际参与训练的尝试 | `rollout/raw_reward`、`rewards`、`truncated`、`response_lengths` | 跨 DP 切分前按实际调度汇总。奖励取一次，任一段截断即计一次，响应长度累加原始段长 |
+| 物理训练段 | `rollout/segment/count`、`rollout/segment/response_len/*` | 每段各计一次。多段批次另保留 `segment/error_cat/*`、`segment/staleness/*` 以及奖励、截断和原始长度的段均值 |
+| Token | `rollout/tokens/response`、`supervised`、`supervised_fraction` | 统计响应总量、掩码有效的监督量及其比值。请求吞吐和缓存统计继续按实际请求及 token 计算 |
+
 ## 分块策略头
 
 `--policy-head-chunk-tokens 256` 在 LM head 投影前逐段取出响应对应的前一位置。前向仅保留所选 token 的 logprob 和监控用的熵。反向逐块重新投影，按实际上游梯度计算 hidden 梯度，并直接累加 FP32 main_grad。共享 embedding 保留输入侧的梯度。分块峰值随块大小和有效词表大小变化。

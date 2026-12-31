@@ -15,6 +15,7 @@ from slime.observability.rollout_data_utils import (
     flatten_rollout_samples,
     load_debug_rollout_data,
     save_debug_rollout_data,
+    subsample_debug_rollout,
     validate_rollout_id_annotated,
 )
 from slime.observability.rollout_metrics import log_eval_rollout_data, log_rollout_data
@@ -651,10 +652,14 @@ class RolloutManager:
 
     def _get_rollout_data(self, rollout_id):
         if self.args.load_debug_rollout_data:
+            ratio = self.args.load_debug_rollout_data_subsample
+            selection = dict(
+                n_samples_per_prompt=getattr(self.args, "n_samples_per_prompt", 1),
+                expected_groups=getattr(self.args, "_debug_source_groups", None),
+            )
             if (
                 self.args.rollout_data_transport == "straw"
                 and self.args.load_debug_rollout_data.endswith(".straw.json")
-                and self.args.load_debug_rollout_data_subsample is None
             ):
                 from slime.data.archive import RolloutArchive
 
@@ -667,6 +672,11 @@ class RolloutManager:
                         raise ValueError("Debug rollout archives must belong to the same straw storage pool and run")
                     data = archive.load_samples()
                     refs = [archive.contents["raw"]] if "raw" in archive.contents else archive.contents["chunks"]
+                    if ratio is not None:
+                        data = subsample_debug_rollout(data, ratio, **selection)
+                        # The original references contain unselected slots. Publish
+                        # only this selection; lazy tensor records stay in the pool.
+                        refs = None
                     self.batch_builder.raw_ref = accept_raw_rollout(
                         RolloutFnTrainOutput(samples=data, sample_refs=refs),
                         self.args,
@@ -677,7 +687,8 @@ class RolloutManager:
             data = load_debug_rollout_data(
                 self.args.load_debug_rollout_data,
                 rollout_id=rollout_id,
-                subsample_ratio=self.args.load_debug_rollout_data_subsample,
+                subsample_ratio=ratio,
+                **selection,
             )
             metrics = None
         else:

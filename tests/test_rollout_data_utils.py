@@ -8,6 +8,7 @@ from slime.observability.rollout_data_utils import (
     flatten_rollout_samples,
     load_debug_rollout_data,
     save_debug_rollout_data,
+    subsample_debug_rollout,
     tensorize_rollout_data_for_training,
     validate_rollout_id_annotated,
     validate_rollout_routed_experts_for_replay,
@@ -119,6 +120,45 @@ def test_save_debug_eval_rollout_data_flattens_datasets(tmp_path):
     saved = torch.load(tmp_path / "rollout_eval_4.pt", weights_only=False)
     assert saved["rollout_id"] == 4
     assert [sample["index"] for sample in saved["samples"]] == [1, 2]
+
+
+@pytest.mark.parametrize("ratio", [True, 0, -0.1, 1.01, float("nan"), float("inf")])
+def test_replay_ratio_range(ratio):
+    with pytest.raises(ValueError, match="subsample"):
+        subsample_debug_rollout([Sample()], ratio)
+
+
+def test_interleaved_replay_preserves_encounter_order_and_repeated_questions():
+    slots = [9, 4, 9, 3, 7, 4, 9, 7, 3]
+    samples = [
+        Sample(group_index=g, index=i, rollout_id=rid, metadata={"sample_id": "same"})
+        for i, (g, rid) in enumerate(zip(slots, [0, 2, 1, 4, 6, 3, 0, 7, 5], strict=True))
+    ]
+    assert [s.index for s in subsample_debug_rollout(samples, 0.5)] == [0, 2, 4, 6, 7]
+    assert [s.index for s in subsample_debug_rollout(samples, 0.75)] == [0, 1, 2, 4, 5, 6, 7]
+    assert subsample_debug_rollout(samples, 1.0) == samples
+    with pytest.raises(ValueError, match="expected 5"):
+        subsample_debug_rollout(samples, 0.5, expected_groups=5)
+    samples[6].group_index = 4
+    with pytest.raises(ValueError, match="multiple prompt groups"):
+        subsample_debug_rollout(samples, 0.5)
+    samples[6].group_index = None
+    with pytest.raises(ValueError, match="group_index"):
+        subsample_debug_rollout(samples, 0.5)
+
+
+def test_legacy_replay_counts_attempts_before_positional_slots():
+    data = [Sample(index=i) for i in [0, 0, 1, 2, 0, 3]]
+    assert [s.index for s in subsample_debug_rollout(data, 0.5, n_samples_per_prompt=2)] == [0, 0, 1, 0]
+    with pytest.raises(ValueError, match="Incomplete positional"):
+        subsample_debug_rollout(data[:-1], 0.5, n_samples_per_prompt=2)
+    assert len(subsample_debug_rollout([Sample() for _ in range(4)], 0.1, n_samples_per_prompt=2)) == 2
+    with pytest.raises(ValueError, match="rollout_id"):
+        subsample_debug_rollout([Sample(metadata={"generation_segment": 0})], 0.5)
+    with pytest.raises(ValueError, match="empty"):
+        subsample_debug_rollout([], 0.5)
+    slots = [Sample(index=i, metadata={"slot": 17 + i % 2}) for i in range(4)]
+    assert [s.index for s in subsample_debug_rollout(slots, 0.5)] == [0, 2]
 
 
 @pytest.mark.parametrize("interactive_first", [False, True])

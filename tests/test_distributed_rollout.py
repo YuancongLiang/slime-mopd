@@ -1463,7 +1463,9 @@ async def _score_fanout(args, samples):
     for sample in samples:
         assert "reward_calls" not in sample.metadata
         sample.metadata["reward_calls"] = 1
-    return [float(sample.index % 2) for sample in samples]
+    # A child index identifies a training row. Both children of a draw
+    # share one verdict, just as in the non-fanout case.
+    return [float(sample.rollout_id % 2) for sample in samples]
 
 
 async def _score_group(args, samples):
@@ -1708,6 +1710,8 @@ def test_two_ray_nodes_generate_transfer_and_restore(tmp_path, fanout, transport
             assert len(samples) == 8 * multiplier
             assert len({sample.group_index for sample in samples}) == 4
             assert sum(sample.multimodal_train_inputs is not None for sample in samples) == 4 * multiplier
+            if fanout:
+                assert all(s.reward == float(s.rollout_id % 2) for s in samples)
             calls.append(("rewards", len(samples)))
             raw = [sample.reward for sample in samples]
             return raw, [value - sum(raw) / len(raw) for value in raw]

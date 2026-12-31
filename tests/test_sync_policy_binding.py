@@ -1,6 +1,7 @@
 """Synchronous RL publication, generation and recovery with CPU engine doubles."""
 
 import asyncio
+import json
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
@@ -220,7 +221,13 @@ def test_straw_requires_actual_policy_and_intact_source(tmp_path):
     )
     restored, _ = resolve_checkpoint(resume)
     assert restored.update_weight_start_version == 71 and restored.start_rollout_id == 4
-    for field, value in (("min_lr", 1e-6), ("optimizer", "sgd"), ("rollout_seed", 31)):
+    for field, value in (
+        ("min_lr", 1e-6),
+        ("optimizer", "sgd"),
+        ("rollout_seed", 31),
+        ("rollout_temperature", 0.5),
+        ("rewards_normalization", False),
+    ):
         with pytest.raises(ValueError, match=field):
             resolve_checkpoint(NS(**vars(resume), **{field: value}))
     with pytest.raises(ValueError, match="destination"):
@@ -228,3 +235,134 @@ def test_straw_requires_actual_policy_and_intact_source(tmp_path):
     (cursor / "queue_state_3.json").write_text("[]")
     with pytest.raises(ValueError, match="verified publication"):
         resolve_checkpoint(resume)
+
+
+@pytest.fixture
+def sync_restart(tmp_path):
+    from slime.data.checkpoint import _save_sync_boundary
+
+    (tmp_path / "rollout").mkdir()
+    (tmp_path / "rollout/global_dataset_state_dict_4.pt").write_bytes(b"input")
+    (tmp_path / "iter_0000004").mkdir()
+    (tmp_path / "iter_0000004/common.pt").write_bytes(b"weights")
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("4")
+    (tmp_path / "prompts.jsonl").write_text("one")
+    args = NS(
+        save=str(tmp_path),
+        sync_policy_binding=True,
+        no_save_rng=False,
+        no_save_optim=False,
+        rollout_data_transport="object-store",
+        prompt_data=f"{tmp_path}/prompts.jsonl@[0:1]",
+        apply_chat_template_kwargs={"enable_thinking": True, "tools": ["x"]},
+        eps_clip=0.15,
+        eps_clip_high=None,
+        eps_clip_c=3.0,
+        lr=1e-5,
+        rollout_temperature=1.0,
+        rewards_normalization=True,
+        rollout_top_p=1.0,
+        grpo_std_normalization=True,
+        n_samples_per_prompt=2,
+    )
+    _save_sync_boundary(args, 4, 38)
+    args.load = args.save
+    return args
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("eps_clip", 0.2),
+        ("eps_clip_high", 0.2),
+        ("eps_clip_c", None),
+        ("rollout_temperature", 0.5),
+        ("rollout_top_p", 0.95),
+        ("rollout_top_k", 42),
+        ("rollout_max_response_len", 32),
+        ("apply_chat_template_kwargs", {"tools": ["x"], "enable_thinking": 1}),
+        ("rewards_normalization", False),
+        ("grpo_std_normalization", False),
+        ("normalize_advantages", True),
+        ("pg_loss_type", "reinforce"),
+        ("calculate_per_token_loss", True),
+        ("dynamic_sampling_filter_path", "x.filter"),
+        ("custom_advantage_function_path", "x.fn"),
+        ("use_rollout_routing_replay", True),
+    ],
+)
+def test_sync_restart_rejects_objective_and_sampler_drift(sync_restart, key, value):
+    setattr(sync_restart, key, value)
+    with pytest.raises(ValueError, match=key):
+        resolve_checkpoint(sync_restart)
+
+
+def test_sync_effective_defaults_and_in_place_dataset_edit(sync_restart, tmp_path):
+    sync_restart.eps_clip_high = 0.15
+    sync_restart.pg_loss_type = "ppo"
+    sync_restart.apply_chat_template_kwargs = {"tools": ["x"], "enable_thinking": True}
+    sync_restart.attempt_end_step = 12
+    resolved, _ = resolve_checkpoint(sync_restart)
+    assert resolved.start_rollout_id == 5 and not hasattr(resolved, "_sync_resume_exception")
+    (tmp_path / "prompts.jsonl").write_text("two")
+    with pytest.raises(ValueError, match="prompt_data_sha256"):
+        resolve_checkpoint(sync_restart)
+
+
+def test_explicit_sync_changes_are_narrow_and_recorded(sync_restart, tmp_path):
+    from slime.data.checkpoint import _sync_manifest_fields
+
+    sync_restart.rollout_temperature = 0.7
+    sync_restart.sync_resume_allow_changes = ["rollout_temperature"]
+    restored, _ = resolve_checkpoint(sync_restart)
+    manifest = _sync_manifest_fields(restored)
+    assert manifest["sync_resume_exception"]["changes"] == {"rollout_temperature": {"from": 1.0, "to": 0.7}}
+    assert manifest["sync_configuration"]["rollout_temperature"] == 0.7
+    assert restored.update_weight_start_version == 38
+    sync_restart.rewards_normalization = False
+    with pytest.raises(ValueError, match="rewards_normalization"):
+        resolve_checkpoint(sync_restart)
+    sync_restart.sync_resume_allow_changes = ["lr"]
+    with pytest.raises(ValueError, match="Unsupported"):
+        resolve_checkpoint(sync_restart)
+    sync_restart.sync_resume_allow_changes = ["rollout_temperature", "rewards_normalization"]
+    (tmp_path / "rollout/global_dataset_state_dict_4.pt").write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="cursor"):
+        resolve_checkpoint(sync_restart)
+
+
+def test_legacy_sync_migration_keeps_every_old_check(sync_restart, tmp_path):
+    from slime.data.checkpoint import _legacy_sync_configuration, _sync_manifest_fields
+
+    path = tmp_path / "rollout/sync_policy_4.json"
+    state = json.loads(path.read_text())
+    state["sync_configuration"] = _legacy_sync_configuration(sync_restart)
+    path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="allow-legacy-sync-checkpoint"):
+        resolve_checkpoint(sync_restart)
+    sync_restart.allow_legacy_sync_checkpoint = True
+    restored, _ = resolve_checkpoint(sync_restart)
+    assert _sync_manifest_fields(restored)["sync_resume_exception"] == {"legacy": True}
+    assert restored._sync_resume_configuration["schema"] == 2
+    sync_restart.lr *= 2
+    with pytest.raises(ValueError, match="lr"):
+        resolve_checkpoint(sync_restart)
+
+
+def test_straw_sync_wal_before_first_checkpoint_does_not_mix_policies(tmp_path):
+    args = NS(
+        sync_policy_binding=True,
+        save=str(tmp_path),
+        rollout_data_transport="straw",
+        rollout_data_dir=None,
+        eps_clip=0.1,
+    )
+    _, plan = resolve_checkpoint(args)
+    (tmp_path / "rollout").mkdir()
+    plan.session["pool"] = str(tmp_path / "storage")
+    (tmp_path / "rollout/session.json").write_text(json.dumps(plan.session))
+    assert resolve_checkpoint(args)[1].mode == "resume"
+    args.eps_clip = 0.2
+    args.sync_resume_allow_changes = ["eps_clip", "eps_clip_high"]
+    with pytest.raises(ValueError, match="Straw WAL"):
+        resolve_checkpoint(args)

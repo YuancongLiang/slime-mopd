@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from slime.data.attempts import group_attempts
 from slime.data.tensor import TensorRef
 from slime.observability import logging_utils
 from slime.observability.metric_utils import (
@@ -44,31 +45,55 @@ _SGLANG_DECODE_PERF_FIELDS = (
 )
 
 
-def compute_metrics_from_samples(args, samples):
-    response_lengths = [
-        (sample.metadata or {}).get("episode_output_tokens", sample.effective_response_length) for sample in samples
-    ]
+def compute_metrics_from_samples(args, samples, *, evaluation=False):
+    # Evaluation already returns one row per call. A custom generator can
+    # reuse rollout_id across those calls, even within the same prompt.
+    attempts = [[s] for s in samples] if evaluation else group_attempts(samples)
+    if not attempts:
+        return {}
+    outcomes = [rows[0] for rows in attempts]
+    response_lengths, lengths = [], []
+    supervised = 0
+    for rows in attempts:
+        # An evaluation row may retain only the final turn. Never multiply
+        # an episode total by the number of physical training segments.
+        total = (rows[0].metadata or {}).get("episode_output_tokens")
+        effective = [int(s.effective_response_length) for s in rows]
+        lengths.extend(effective)
+        supervised += sum(n for s, n in zip(rows, effective, strict=True) if not s.remove_sample)
+        response_lengths.append(int(total) if total is not None else sum(effective))
 
-    log_dict = {}
+    log_dict = {"attempt/count": len(attempts)}
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
-    log_dict |= _compute_zero_std_metrics(args, samples)
+    log_dict |= _compute_zero_std_metrics(args, outcomes)
+    log_dict |= _compute_agent_compaction_metrics(outcomes, grouped=True)
+    log_dict |= _compute_reward_cat_metrics(args, outcomes, grouped=True)
+    log_dict["repetition_frac"] = sum(any(has_repetition(s.response) for s in rows) for rows in attempts) / len(
+        attempts
+    )
+    if not evaluation:
+        total = sum(int(s.response_length) for s in samples)
+        log_dict["segment/count"] = len(samples)
+        log_dict |= dict_add_prefix(compute_statistics(lengths), "segment/response_len/")
+        if len(samples) != len(outcomes):
+            log_dict |= dict_add_prefix(_compute_reward_cat_metrics(args, samples, grouped=True), "segment/")
+        log_dict["tokens/response"] = total
+        log_dict["tokens/supervised"] = supervised
+        log_dict["tokens/supervised_fraction"] = supervised / total if total else 0.0
+    # Sampler and cache telemetry refers to actual requests and tokens.
     log_dict |= _compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(samples)
-    log_dict |= _compute_agent_compaction_metrics(samples)
-    log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict |= _compute_top_p_kept_vocab_metrics(samples)
-    log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
     return log_dict
 
 
-def _compute_agent_compaction_metrics(samples):
+def _compute_agent_compaction_metrics(samples, *, grouped=False):
     # Every training segment carries its trajectory's counters. Count each
     # trajectory once so repeated context cannot bias the averages.
-    trajectories = {}
-    for sample in samples:
-        key = (sample.group_index, sample.rollout_id if sample.rollout_id is not None else sample.index)
-        trajectories.setdefault(key, (sample.metadata or {}).get("agent_metrics", {}))
-    counts = [metrics["compact_count"] for metrics in trajectories.values() if "compact_count" in metrics]
+    if not grouped:
+        samples = [rows[0] for rows in group_attempts(samples)]
+    trajectories = ((s.metadata or {}).get("agent_metrics", {}) for s in samples)
+    counts = [metrics["compact_count"] for metrics in trajectories if "compact_count" in metrics]
     if not counts:
         return {}
     return {"compact_count": sum(counts) / len(counts)}
@@ -232,11 +257,13 @@ def _compute_prefix_cache_metrics(all_samples: list[Sample]):
     return metrics
 
 
-def _compute_reward_cat_metrics(args, all_samples: list[Sample]):
+def _compute_reward_cat_metrics(args, all_samples: list[Sample], *, grouped=False):
     reward_cat_key = args.log_reward_category
     if reward_cat_key is None:
         return {}
 
+    if not grouped:
+        all_samples = [rows[0] for rows in group_attempts(all_samples)]
     samples_of_reward_cat = group_by(all_samples, lambda s: s.reward[reward_cat_key])
 
     return {f"error_cat/{reward_cat}": len(s) / len(all_samples) for reward_cat, s in samples_of_reward_cat.items()}
@@ -256,7 +283,7 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
         rewards = data[key]["rewards"]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)

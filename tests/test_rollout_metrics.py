@@ -5,12 +5,78 @@ import numpy as np
 import pytest
 import torch
 
-from slime.observability.rollout_metrics import _compute_agent_compaction_metrics, _compute_top_p_kept_vocab_metrics
+from slime.observability.rollout_metrics import (
+    _compute_agent_compaction_metrics,
+    _compute_reward_cat_metrics,
+    _compute_top_p_kept_vocab_metrics,
+    compute_metrics_from_samples,
+    compute_perf_metrics_from_samples,
+)
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.utils.misc import decode_int32_meta_array
+from slime.utils.staleness import compute_staleness_metrics
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
+
+
+def test_unequal_episode_lengths_have_independent_attempt_segment_and_token_metrics():
+    args = Namespace(
+        advantage_estimator="grpo", reward_key="score", log_reward_category="category", rollout_num_gpus=1
+    )
+    samples = [
+        Sample(
+            group_index=0,
+            index=i,
+            rollout_id=rid,
+            response_length=10 if rid == 8 else 50,
+            weight_versions=["10"] if rid == 8 else ["10", "8"],
+            response="x" * 11000 if i == 3 else "ok",
+            reward={"category": "success" if rid == 8 else "failure", "score": int(rid == 8)},
+            metadata={"sample_id": "one prompt"},
+        )
+        for i, rid in enumerate((8, 9, 8, 8))
+    ]
+    result = compute_metrics_from_samples(args, samples)
+    assert result["error_cat/success"] == result["error_cat/failure"] == result["repetition_frac"] == 0.5
+    assert result["segment/error_cat/success"] == 0.75
+    assert _compute_reward_cat_metrics(args, samples)["error_cat/success"] == 0.5
+    assert result["attempt/count"] == 2 and result["segment/count"] == 4
+    assert result["response_len/mean"] == 40 and result["segment/response_len/mean"] == 20
+    assert result["tokens/response"] == result["tokens/supervised"] == 80
+    ages = compute_staleness_metrics(samples, 10)
+    assert ages["staleness/mean"] == 1 and ages["segment/staleness/mean"] == 0.5
+    samples[0].loss_mask = [0, 1] * 5
+    samples[2].weight_versions = ["9", "6"]
+    assert compute_staleness_metrics(samples, 10)["staleness/mean"] == 3
+    samples[3].weight_versions = []
+    ages = compute_staleness_metrics(samples, 10)
+    assert ages["staleness/unknown_count"] == 1 and ages["staleness/mean"] == 2
+    result = compute_metrics_from_samples(args, samples)
+    assert result["response_len/mean"] == 37.5
+    assert result["tokens/supervised"] == 75 and result["tokens/supervised_fraction"] == 75 / 80
+    perf = compute_perf_metrics_from_samples(args, samples, 5)
+    assert perf["tokens_per_gpu_per_sec"] == 16 and perf["effective_tokens_per_gpu_per_sec"] == 15
+
+
+def test_collapsed_evaluation_and_anonymous_samples_keep_independent_draws():
+    args = Namespace(advantage_estimator="ppo", log_reward_category=None)
+    samples = [
+        Sample(index=i, rollout_id=77, response_length=2, metadata={"episode_output_tokens": n})
+        for i, n in enumerate([16, 8])
+    ]
+    result = compute_metrics_from_samples(args, samples, evaluation=True)
+    assert result["attempt/count"] == 2 and result["response_len/mean"] == 12
+    assert "tokens/response" not in result
+    samples = [Sample(response_length=i, metadata={"sample_id": "same"}) for i in [1, 3]]
+    assert compute_metrics_from_samples(args, samples)["response_len/mean"] == 2
+    for s in samples:
+        s.index = 0
+        s.metadata.update(episode_output_tokens=4)
+    result = compute_metrics_from_samples(args, samples)
+    assert result["attempt/count"] == 1 and result["response_len/mean"] == 4
+    samples[-1].group_index = 2
+    assert compute_metrics_from_samples(args, samples)["attempt/count"] == 2
 
 
 def test_raw_reward_before_filters_counts_rejected_trajectories_once_before_mutation():

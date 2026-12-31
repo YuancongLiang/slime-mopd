@@ -81,6 +81,35 @@ def training_pass_rates(groups, group_size, *, selected=None):
     return result
 
 
+def scheduled_attempt_metrics(data, partitions):
+    """Aggregate admitted rows globally before a trajectory can straddle DP ranks.
+
+    Each rank receives the same small summary. Sum lengths across segments,
+    count a truncation anywhere, and take the shared outcome exactly once.
+    """
+    ids = data["rollout_ids"]
+    selected = {i for part in partitions for i in part}
+    rows = {}
+    for i, rid in enumerate(ids):
+        if i in selected:
+            rows.setdefault(rid, []).append(i)
+    if not rows:
+        return {}
+    result = {}
+    for key in ("raw_reward", "rewards", "truncated", "response_lengths"):
+        if key not in data:
+            continue
+        values = data[key]
+        if key == "response_lengths":
+            total = sum(values[i] for i in selected)
+        elif key == "truncated":
+            total = sum(any(values[i] for i in group) for group in rows.values())
+        else:
+            total = sum(values[group[0]] for group in rows.values())
+        result[key] = float(total) / len(rows)
+    return result
+
+
 def _estimate_pass_at_k(num_samples, num_correct, k):
     """
     Estimates pass@k of each problem and returns them in an array.

@@ -450,6 +450,39 @@ def make_slime_validate_args(**overrides):
     return types.SimpleNamespace(**values)
 
 
+def test_sync_configuration_sees_custom_yaml_before_resolving(monkeypatch, tmp_path):
+    module = load_slime_arguments_module(monkeypatch)
+    path = tmp_path / "custom.yaml"
+    path.write_text("eps_clip: 0.12\nrollout_temperature: 0.7\n")
+    args = make_slime_validate_args(sync_policy_binding=True, custom_config_path=str(path))
+    validated, _ = module.slime_validate_args(args)
+    config = validated._sync_resume_configuration
+    assert config["eps_clip_high"] == validated.eps_clip_high == 0.12
+    assert config["rollout_temperature"] == validated.rollout_temperature == 0.7
+    path.write_text("eps_clip: 0.12\nrollout_temperature: 0.7\nreward_scale: 0.8\n")
+    changed, _ = module.slime_validate_args(args)
+    assert config["custom_config_sha256"] != changed._sync_resume_configuration["custom_config_sha256"]
+    path.write_text("sync_policy_binding: false\n")
+    with pytest.raises(ValueError, match="disable --sync"):
+        module.slime_validate_args(args)
+
+
+@pytest.mark.parametrize("batch", [None, 16])
+def test_debug_selection_changes_the_derived_batch_plan(monkeypatch, batch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(
+        load_debug_rollout_data="test.pt",
+        load_debug_rollout_data_subsample=0.5,
+        rollout_batch_size=8,
+        n_samples_per_prompt=4,
+        num_steps_per_rollout=2,
+        global_batch_size=batch,
+    )
+    validated, _ = module.slime_validate_args(args)
+    assert validated._debug_source_groups == 8
+    assert (validated.rollout_batch_size, validated.global_batch_size) == (4, 8)
+
+
 def test_trainer_fault_tolerance_saves_reshardable_optimizer(monkeypatch, tmp_path):
     module = load_slime_arguments_module(monkeypatch)
     args = make_slime_validate_args(

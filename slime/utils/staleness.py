@@ -1,5 +1,6 @@
 """Policy age in weight-update units (fresh samples have age zero)."""
 
+from slime.data.attempts import group_attempts
 from slime.utils.types import Sample
 
 
@@ -13,7 +14,9 @@ def sample_staleness(sample: Sample, current_weight_version: int) -> int | None:
 
 def version_staleness(versions, current_weight_version: int) -> int | None:
     """Use the oldest generation version, skipping incomplete or future histories."""
-    if not versions or any(not str(v).isascii() or not str(v).removeprefix("-").isdigit() for v in versions):
+    if not isinstance(versions, (list, tuple)) or not versions:
+        return None
+    if any(not str(v).isascii() or not str(v).removeprefix("-").isdigit() for v in versions):
         return None
     numeric_versions = [int(v) for v in versions]
     if max(numeric_versions) > current_weight_version:
@@ -24,7 +27,19 @@ def version_staleness(versions, current_weight_version: int) -> int | None:
 def compute_staleness_metrics(samples: list[Sample], current_weight_version: int | None) -> dict[str, float | int]:
     if current_weight_version is None:
         return {}
-    ages = [sample_staleness(sample, current_weight_version) for sample in samples]
+    ages, segments = [], []
+    for rows in group_attempts(samples):
+        values = [sample_staleness(s, current_weight_version) for s in rows]
+        segments.extend(values)
+        # One missing history makes the oldest policy of the attempt unknowable.
+        ages.append(None if None in values else max(values))
+    metrics = _age_metrics(ages)
+    if len(segments) != len(ages):
+        metrics.update({f"segment/{key}": value for key, value in _age_metrics(segments).items()})
+    return metrics
+
+
+def _age_metrics(ages):
     known = [age for age in ages if age is not None]
     metrics: dict[str, float | int] = {"staleness/unknown_count": len(ages) - len(known)}
     if known:

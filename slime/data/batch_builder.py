@@ -15,10 +15,10 @@ from pathlib import Path
 import ray
 import torch
 
-from slime.data.attempts import admit_attempts, validate_gspo_segments
+from slime.data.attempts import admit_attempts, attempt_key, validate_gspo_segments
 from slime.data.tensor import TensorRef
 from slime.data.transport import DiskPayloadRef, TrainBatchRef, pack_rollout_payload
-from slime.observability.metric_utils import training_pass_rates
+from slime.observability.metric_utils import scheduled_attempt_metrics, training_pass_rates
 from slime.observability.rollout_data_utils import (
     tensorize_rollout_data_for_training,
     validate_rollout_routed_experts_for_replay,
@@ -255,12 +255,11 @@ class BatchBuilder:
             rollouts = {}
             sample_rollouts = []
             for position, (sample, reward) in enumerate(zip(samples, raw_rewards, strict=True)):
-                rid = sample.rollout_id if sample.rollout_id is not None else sample.index
-                key = ("rollout", rid) if rid is not None else ("position", position)
+                key = attempt_key(sample, position)
                 if key in rollouts:
                     group, previous_reward, _ = rollouts[key]
                     if group != sample.group_index or previous_reward != reward:
-                        raise ValueError(f"Segments of rollout {rid} must share a prompt group and outcome reward")
+                        raise ValueError(f"Segments of rollout {key[1]} must share a prompt group and outcome reward")
                 else:
                     rollouts[key] = (sample.group_index, reward, len(rollouts))
                 sample_rollouts.append(rollouts[key][2])
@@ -549,6 +548,13 @@ class BatchBuilder:
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
         )
+        attempt_metrics = None
+        if len(set(data["rollout_ids"])) != len(total_lengths) or sum(map(len, partitions)) != len(total_lengths):
+            if transport == "straw":
+                # No token tensors or routing captures are needed for these scalar columns.
+                columns = dict(raw_reward=None, rewards=None, truncated=None, response_lengths=None)
+                data.update(reference.load(selection=columns))
+            attempt_metrics = scheduled_attempt_metrics(data, partitions)
         fields = [
             "tokens",
             "multimodal_train_inputs",
@@ -599,6 +605,8 @@ class BatchBuilder:
                 "num_microbatches": num_microbatches,
                 "micro_batch_indices": micro_batch_indices[rank],
             }
+            if attempt_metrics:
+                schedule["attempt_metrics"] = attempt_metrics
             if stats is not None:
                 schedule["update_statistics"] = stats
                 schedule["update_summary"] = getattr(self, "update_summary", {})

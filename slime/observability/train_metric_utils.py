@@ -198,6 +198,7 @@ def log_rollout_data(
             "source_names",
             "local_raw_reward",
             "passrate_metrics",
+            "attempt_metrics",
             "opd_targets",
             "_opd_cpu_inputs",
             "opd_domains",
@@ -249,6 +250,15 @@ def log_rollout_data(
             else:
                 raise ValueError(f"Unsupported type: {type(value)} for key: {key}")
 
+        for key, mean in rollout_data.get("attempt_metrics", {}).items():
+            # raw_reward is a replicated global array. Use the local view for
+            # the physical segment mean, excluding any unscheduled tail.
+            if key == "raw_reward" and "local_raw_reward" in rollout_data:
+                local = rollout_data["local_raw_reward"]
+                log_dict[f"segment/{key}"] = (sum(local), len(local))
+            elif key in log_dict:
+                log_dict[f"segment/{key}"] = log_dict[key]
+            log_dict[key] = mean
         reduced_log_dict = gather_log_data("rollout", args, rollout_id, log_dict)
         if args.ci_test and reduced_log_dict is not None:
             if (

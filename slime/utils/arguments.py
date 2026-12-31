@@ -394,6 +394,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Verify each synchronous RL publication, engine set and per-request weight version.",
             )
             parser.add_argument(
+                "--sync-resume-allow-changes",
+                nargs="+",
+                help="Explicitly change named policy fields on restart, e.g. eps_clip eps_clip_high. "
+                "The checkpoint records each change. Input and optimizer identity remain mandatory.",
+            )
+            parser.add_argument(
+                "--allow-legacy-sync-checkpoint",
+                action="store_true",
+                help="Migrate an audited old synchronous checkpoint with unrecorded policy settings.",
+            )
+            parser.add_argument(
                 "--max-rollout-staleness",
                 type=int,
                 default=None,
@@ -1520,7 +1531,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--load-debug-rollout-data-subsample",
                 type=float,
                 default=None,
-                help="Subsample a portion of the debug rollout data for faster debugging.",
+                help="Replay a fraction in (0, 1] of complete prompt groups, keeping at least one group.",
             )
             parser.add_argument(
                 "--save-debug-train-data",
@@ -2029,6 +2040,23 @@ def slime_validate_args(args):
     from slime.utils.score_centering import validate_score_centering_args
 
     args = copy.deepcopy(args)
+    # A synchronous restart must validate what the trainer will actually use.
+    # Keep the historical late override order for unrelated, non-bound runs.
+    custom = {}
+    if getattr(args, "custom_config_path", None):
+        with open(args.custom_config_path) as f:
+            custom = yaml.safe_load(f) or {}
+        if not isinstance(custom, dict) or not all(isinstance(k, str) for k in custom):
+            raise ValueError("Custom YAML must be a mapping of argument names to values")
+        if getattr(args, "sync_policy_binding", False) or custom.get("sync_policy_binding"):
+            reserved = {"sync_resume_allow_changes", "allow_legacy_sync_checkpoint", "custom_config_path"}
+            if any(k.startswith("_") or k in reserved for k in custom):
+                raise ValueError("Reserved synchronous restart controls cannot be set in custom YAML")
+            if custom.get("sync_policy_binding", True) is not True:
+                raise ValueError("Custom YAML cannot disable --sync-policy-binding")
+            vars(args).update(custom)
+            args._sync_custom_keys = sorted(custom)
+            custom = {}
     if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
         raise ValueError("--rollout-cleanup-timeout must be positive")
     get_pg_loss_type(args)
@@ -2287,6 +2315,10 @@ def slime_validate_args(args):
     if args.flush_cache_interval == 1 and args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
 
+    if getattr(args, "load_debug_rollout_data_subsample", None) is not None:
+        from slime.observability.rollout_data_utils import configure_debug_subsample
+
+        configure_debug_subsample(args)
     if args.num_steps_per_rollout is not None:
         if args.num_steps_per_rollout <= 0 or (
             args.rollout_batch_size * args.n_samples_per_prompt % args.num_steps_per_rollout
@@ -2331,13 +2363,10 @@ def slime_validate_args(args):
         if args.routing_replay_prefetch_microbatches < 0:
             raise ValueError("--routing-replay-prefetch-microbatches must be non-negative")
 
-    if args.custom_config_path:
-        with open(args.custom_config_path) as f:
-            data = yaml.safe_load(f) or {}
-        for k, v in data.items():
-            if hasattr(args, k):
-                logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
-            setattr(args, k, v)
+    for k, v in custom.items():
+        if hasattr(args, k):
+            logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
+        setattr(args, k, v)
 
     if getattr(args, "routing_agreement_interval", 0):
         if args.routing_agreement_interval < 0:

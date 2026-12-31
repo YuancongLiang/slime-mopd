@@ -18,6 +18,23 @@ class Attempt:
     question: str | int | None = None
 
 
+def attempt_key(sample, position):
+    """Match admission identity without coalescing anonymous or repeated question IDs."""
+    rid = getattr(sample, "rollout_id", None)
+    if rid is None:
+        rid = getattr(sample, "index", None)
+    return ("rollout", rid) if rid is not None else ("position", position)
+
+
+def group_attempts(samples):
+    """Collect even interleaved segments in first-seen order, scoped to their prompt slot."""
+    groups = {}
+    for i, sample in enumerate(samples):
+        key = (getattr(sample, "group_index", None), attempt_key(sample, i))
+        groups.setdefault(key, []).append(sample)
+    return list(groups.values())
+
+
 def record_segment_count(result):
     """Capture the producer's count before a filter can lose an entire suffix."""
     if isinstance(result, list) and any("generation_segment" in (s.metadata or {}) for s in result):

@@ -1,3 +1,4 @@
+import copy
 import logging
 from pathlib import Path
 from typing import Any
@@ -5,6 +6,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from slime.data.attempts import attempt_key
 from slime.data.tensor import TensorRef, materialize_tensor_refs
 from slime.utils.routed_experts import validate_routed_experts_value
 from slime.utils.types import Sample
@@ -119,8 +121,78 @@ def flatten_rollout_samples(node) -> list[Sample]:
     return [sample for item in node for sample in flatten_rollout_samples(item)]
 
 
-def load_debug_rollout_data(path_template, *, rollout_id: int, subsample_ratio=None) -> list[Sample]:
-    path = path_template.format(rollout_id=rollout_id)
+def _subsample_size(count, ratio):
+    if isinstance(ratio, bool) or not 0 < ratio <= 1:
+        raise ValueError("--load-debug-rollout-data-subsample must be in (0, 1]")
+    if count <= 0:
+        raise ValueError("Cannot subsample an empty rollout")
+    return max(1, int(count * ratio))
+
+
+def configure_debug_subsample(args):
+    """Align admission, reward hooks and the training schedule to the selected prompt plan."""
+    ratio = getattr(args, "load_debug_rollout_data_subsample", None)
+    if ratio is None:
+        return
+    if not args.load_debug_rollout_data:
+        raise ValueError("--load-debug-rollout-data-subsample requires --load-debug-rollout-data")
+    original = args.rollout_batch_size
+    selected = _subsample_size(original, ratio)
+    args._debug_source_groups = original
+    args.rollout_batch_size = selected
+    # Preserve the usual one-step plan. An explicitly smaller optimizer
+    # batch still uses the configured short-step / divisibility policy.
+    steps = getattr(args, "num_steps_per_rollout", None) or 1
+    if args.global_batch_size is not None and args.global_batch_size * steps == original * args.n_samples_per_prompt:
+        args.global_batch_size = selected * args.n_samples_per_prompt // steps
+    logger.info("Debug replay selected %d of %d prompt groups", selected, original)
+
+
+def subsample_debug_rollout(samples, ratio, *, n_samples_per_prompt=1, expected_groups=None):
+    """Select whole prompt slots from both ends, preserving physical order and original IDs."""
+    if type(n_samples_per_prompt) is not int or n_samples_per_prompt < 1:
+        raise ValueError("Debug replay requires a positive n_samples_per_prompt")
+    explicit = any(s.group_index is not None for s in samples)
+    slots = any("slot" in (s.metadata or {}) for s in samples)
+    by_attempt, positions = {}, {}
+    for i, sample in enumerate(samples):
+        key = attempt_key(sample, i)
+        meta = sample.metadata or {}
+        if key[0] == "position" and ("generation_segment" in meta or "episode_segments" in meta):
+            raise ValueError("Segmented replay requires rollout_id or index")
+        if explicit or slots:
+            slot = sample.group_index if explicit else meta.get("slot")
+            if slot is None or meta.get("slot", slot) != slot:
+                raise ValueError("Missing or conflicting group_index/slot in debug replay")
+        else:
+            # Legacy flat archives have K consecutive attempts per prompt.
+            # Several rows of a compact attempt must consume just one draw.
+            slot = by_attempt.get(key, len(by_attempt) // n_samples_per_prompt)
+        if by_attempt.setdefault(key, slot) != slot:
+            raise ValueError(f"Rollout {key[1]} spans multiple prompt groups in debug replay")
+        positions.setdefault(slot, []).append(i)
+    if not explicit and not slots and len(by_attempt) % n_samples_per_prompt:
+        raise ValueError("Incomplete positional prompt group in debug replay")
+    if expected_groups is not None and len(positions) != expected_groups:
+        raise ValueError(f"Debug replay expected {expected_groups} original prompt groups, got {len(positions)}")
+    count = _subsample_size(len(positions), ratio)
+    groups = list(positions)
+    chosen = groups[: (count + 1) // 2] + groups[len(groups) - count // 2 :]
+    keep = {i for group in chosen for i in positions[group]}
+    result = [s for i, s in enumerate(samples) if i in keep]
+    if slots and not explicit:
+        # Promote legacy slot metadata for admission without editing the archive.
+        result = [copy.copy(s) for s in result]
+        for sample in result:
+            sample.group_index = sample.metadata["slot"]
+    logger.info("Replaying %d/%d prompt groups and %d/%d segments", count, len(groups), len(keep), len(samples))
+    return result
+
+
+def load_debug_rollout_data(
+    path_template, *, rollout_id: int, subsample_ratio=None, n_samples_per_prompt=1, expected_groups=None
+) -> list[Sample]:
+    path = str(Path(path_template.format(rollout_id=rollout_id)).expanduser())
     if path.endswith(".straw.json"):
         from slime.data.archive import RolloutArchive
 
@@ -130,14 +202,8 @@ def load_debug_rollout_data(path_template, *, rollout_id: int, subsample_ratio=N
         data = torch.load(path, weights_only=False)["samples"]
         data = [Sample.from_dict(sample) for sample in data]
     if subsample_ratio is not None:
-        original_num_rows = len(data)
-        rough_subsample_num_rows = int(original_num_rows * subsample_ratio)
-        data = data[: rough_subsample_num_rows // 2] + data[-rough_subsample_num_rows // 2 :]
-        logger.info(
-            "Subsample loaded debug rollout data using ratio=%s and change num rows %s -> %s",
-            subsample_ratio,
-            original_num_rows,
-            len(data),
+        data = subsample_debug_rollout(
+            data, subsample_ratio, n_samples_per_prompt=n_samples_per_prompt, expected_groups=expected_groups
         )
     return data
 

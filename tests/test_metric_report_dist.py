@@ -198,6 +198,7 @@ def _rollout_log_distributed_worker(
     dp_group = init_worker_process_group(rank, world_size, master_port)
     try:
         from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+        from slime.observability.metric_utils import scheduled_attempt_metrics
         from slime.observability.train_metric_utils import gather_and_reduce_log_dict, rollout_log_metric_contribution
 
         all_total_lengths = FOUR_ROLLOUT_TOTAL_LENGTHS
@@ -242,6 +243,17 @@ def _rollout_log_distributed_worker(
             "rank_local_mean": float(sum(my_tl)) / len(my_tl),
         }
 
+        # Three segments share one verdict. Replicating the global attempt
+        # summary must give the same result for any DP partition / CP replication.
+        data = dict(
+            rollout_ids=[2, 3, 2, 2],
+            raw_reward=[1, 0, 1, 1],
+            response_lengths=[10, 50, 10, 10],
+            truncated=[0, 0, 1, 0],
+        )
+        parts = [list(range(i, 4, dp_size)) for i in range(dp_size)]
+        log_dict.update(scheduled_attempt_metrics(data, parts))
+        log_dict["segment/raw_reward"] = (sum(data["raw_reward"][i] for i in my_indices), len(my_indices))
         reduced = gather_and_reduce_log_dict(log_dict, dp_size=world_size, dp_src_rank=0, dp_group=dp_group)
 
         if rank == 0:
@@ -291,6 +303,9 @@ def test_rollout_log_real_distributed_multi_key(dp_size, cp_size, tmp_path):
     assert reduced["total_lengths_per_sample"] == pytest.approx(12.0)
     # mean-across-ranks: every rank's local mean is 12, so cross-rank mean is 12.
     assert reduced["rank_local_mean"] == pytest.approx(12.0)
+    assert reduced["raw_reward"] == reduced["truncated"] == 0.5
+    assert reduced["response_lengths"] == 40
+    assert reduced["segment/raw_reward"] == 0.75
 
 
 # Keep an explicit reference to silence "unused import" complaints while
