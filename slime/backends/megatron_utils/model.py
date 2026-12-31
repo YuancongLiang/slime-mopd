@@ -3,6 +3,7 @@ import gc
 import logging
 import math
 import os
+import time
 from argparse import Namespace
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
@@ -218,11 +219,18 @@ def get_optimizer_param_scheduler(args: Namespace, optimizer: MegatronOptimizer)
     # resume), so the worst case is the cosine/linear schedule reaches its
     # plateau slightly early or late. Pass ``--lr-decay-iters`` explicitly if you
     # need exact decay control.
-    args.train_iters = args.num_rollout * args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size
+    per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
+    if getattr(args, "allow_short_rollout_step", False):
+        args.train_iters = args.num_rollout * math.ceil(per_rollout / args.global_batch_size)
+        wd_incr_steps = args.num_rollout * per_rollout
+    else:
+        args.train_iters = args.num_rollout * per_rollout // args.global_batch_size
+        wd_incr_steps = args.train_iters * args.global_batch_size
     if args.lr_decay_iters is None:
         args.lr_decay_iters = args.train_iters
-    lr_decay_steps = args.lr_decay_iters * args.global_batch_size
-    wd_incr_steps = args.train_iters * args.global_batch_size
+        lr_decay_steps = wd_incr_steps
+    else:
+        lr_decay_steps = args.lr_decay_iters * args.global_batch_size
     wsd_decay_steps = None
     if args.lr_wsd_decay_iters is not None:
         wsd_decay_steps = args.lr_wsd_decay_iters * args.global_batch_size
@@ -544,6 +552,7 @@ def train_one_step(
     num_microbatches: int,
     step_global_batch_size: int,
     microbatch_pbar=None,
+    update_event=None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -684,6 +693,11 @@ def train_one_step(
                 ):
                     with opd_collector.time("learner_forward", gpu=True):
                         output_tensor = model(**forward_kwargs)
+            elif getattr(args, "policy_head_chunk_tokens", 0):
+                from .policy_head import policy_head
+
+                with policy_head(args, model, batch):
+                    output_tensor = model(**forward_kwargs)
             else:
                 with sampled_head(args, model, batch), opd_collector.time("learner_forward", gpu=True):
                     output_tensor = model(**forward_kwargs)
@@ -746,6 +760,9 @@ def train_one_step(
 
         check_mtp_only_grad(model, step_id)
 
+    if update_event is not None:
+        update_event.update(applied=bool(valid_step), before=opt_param_scheduler.num_steps,
+                            applied_lr=[float(g["lr"]) for g in optimizer.param_groups] if valid_step else [])
     if valid_step:
         # Update parameters.
         with opd_collector.time("optimizer", gpu=True):
@@ -795,7 +812,7 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     global_batch_sizes: Sequence[int],
-) -> None:
+) -> list[dict] | None:
     """Run training over a rollout consisting of multiple steps.
 
     The model is switched to train mode, training hooks are configured, and
@@ -905,11 +922,16 @@ def train(
         disable=_disable_tqdm_for_non_main_rank(),
     )
 
+    update_records = []
+    journal = getattr(args, "update_metrics_dir", None)
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
 
         if getattr(args, "loss_type", None) == "full_vocab_opd":
             args._opd_train_step = rollout_id * num_steps_per_rollout + step_id
+        if journal:
+            started = time.monotonic()
+        event = {} if journal else None
         # Run training step.
         loss_dict, grad_norm = train_one_step(
             args,
@@ -922,6 +944,7 @@ def train(
             num_microbatches[step_id],
             global_batch_sizes[step_id],
             microbatch_pbar=microbatch_pbar,
+            **({"update_event": event} if journal else {}),
         )
 
         if step_id == 0:
@@ -1011,6 +1034,12 @@ def train(
 
             # Per-step gbs — uneven step sizes are easy to miss without this.
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
+            if journal:
+                event.update(after=opt_param_scheduler.num_steps, batch_size=global_batch_sizes[step_id],
+                             elapsed_s=time.monotonic() - started,
+                             train={k:v for k,v in log_dict.items() if not k.startswith("train/lr-pg_")},
+                             rollout=data_iterator[0].rollout_data["update_statistics"][step_id])
+                update_records.append(event)
             log_dict["train/step"] = accumulated_step_id
             if "train/opd_entropy_tokens" in log_dict:
                 from slime.observability.opd_metrics import get_collector
@@ -1068,6 +1097,8 @@ def train(
     # Close out pre-hooks if using distributed optimizer and overlapped param gather.
     if pre_hook_enabled:
         disable_forward_pre_hook(model)
+    if journal:
+        return update_records
 
 
 def save(

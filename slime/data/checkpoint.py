@@ -47,6 +47,13 @@ def _sync_configuration(args):
         "exp_avg_sq_dtype",
     )
     values = {**_initial_configuration(args), **{key: getattr(args, key, None) for key in keys}}
+    for key in ("allow_short_rollout_step", "policy_head_chunk_tokens", "quarantine_failed_attempts"):
+        if getattr(args, key, None):
+            values[key] = getattr(args, key)
+    if getattr(args, "rollout_length_pools", False):
+        for key in ("rollout_length_pools", "rollout_pool_reserve_tokens", "rollout_backup_delay_s",
+                    "rollout_repeat_count", "rollout_repeat_period"):
+            values[key] = getattr(args, key)
     # Normalize dtype objects, paths and sequences exactly as the manifest will store them.
     return json.loads(json.dumps(values, default=str))
 
@@ -72,6 +79,9 @@ def _sync_checkpoint_files(root, step):
     if not payloads:
         raise ValueError(f"Missing synchronous model checkpoint {directory}")
     payloads.append(root / "rollout" / f"global_dataset_state_dict_{step}.pt")
+    admission = root / "rollout" / f"admission_{step}.json"
+    if admission.exists():
+        payloads.append(admission)
     files = {}
     for path in payloads:
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
@@ -99,6 +109,9 @@ def _save_sync_boundary(args, step, version):
         "files": _sync_checkpoint_files(root, step),
         "resumable": not args.no_save_rng and (not args.no_save_optim or getattr(args, "use_stateless_adam", False)),
     }
+    if getattr(args, "update_metrics_dir", None):
+        cursor = root / "rollout" / f"updates_{step}.json"
+        manifest["update_cursor_sha256"] = hashlib.sha256(cursor.read_bytes()).hexdigest()
     path = root / "rollout" / f"sync_policy_{step}.json"
     temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     try:
@@ -130,6 +143,10 @@ def _restore_sync_boundary(args):
         raise ValueError(f"No verified synchronous publication boundary for step {step}: {path}")
     state = json.loads(path.read_text())
     _verify_sync_configuration(args, state)
+    if "update_cursor_sha256" in state:
+        cursor = root / "rollout" / f"updates_{step}.json"
+        if hashlib.sha256(cursor.read_bytes()).hexdigest() != state["update_cursor_sha256"]:
+            raise ValueError("Optimizer journal differs from the saved synchronous boundary")
     if (
         state.get("schema") != 1
         or state.get("rollout_id") != step
@@ -181,6 +198,8 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     # A recovery boundary must wait for async model writes to finish before it
     # can declare earlier batches safe to discard.
     force_sync = bound or straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
+    if getattr(args, "checkpoint_publish_dir", None) or rollout_id + 1 == getattr(args, "attempt_end_step", None):
+        force_sync = True
     if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
         force_sync = True
     if straw_checkpoint and (Path(args.save) / "rollout" / f"committed_{rollout_id}.json").exists():
@@ -258,6 +277,8 @@ def commit_checkpoint(args, rollout_id, *, model_args, weight_version=None):
             finally:
                 os.close(fd)
     names = ["queue_state", "builder_state"]
+    if getattr(args, "update_metrics_dir", None):
+        names.append("updates")
     if getattr(args, "opd_objective", None) == "full_vocab_reverse_kl":
         names.append("opd_state")
     for name in names:
@@ -392,6 +413,14 @@ def resolve_checkpoint(args):
     """
     args = copy.deepcopy(args)
     mode, dataset_cursor = "new", None
+    if getattr(args, "load", None):
+        source = Path(args.load).resolve()
+        if source.name.startswith("step_") and (source / "manifest.json").is_file():
+            from slime.data.publication import verify_snapshot
+
+            published = verify_snapshot(source)
+            if getattr(args, "ckpt_step", None) not in (None, published):
+                raise ValueError("Selected step differs from immutable published checkpoint")
     if getattr(args, "sync_policy_binding", False):
         args._sync_resume_configuration = _sync_configuration(args)
     if getattr(args, "rollout_data_transport", None) != "straw":

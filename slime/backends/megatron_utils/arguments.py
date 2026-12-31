@@ -4,6 +4,7 @@ import logging
 from megatron.training.arguments import parse_args as _megatron_parse_args
 from megatron.training.arguments import validate_args as _megatron_validate_args
 
+from slime.utils.actor_layout import actor_world_size
 from slime.utils.model_config import load_hf_config
 
 try:
@@ -91,6 +92,10 @@ def _is_moe_config(hf_config):
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron validations."""
 
+    if getattr(args, "allow_short_rollout_step", False) and getattr(args, "eval_global_batch_size", None) is None:
+        # Slime evaluates through rollout. Keep Megatron's unused eval calculator divisible
+        # without changing the training horizon or the real per-step batch sizes.
+        args.eval_global_batch_size = args.world_size * (getattr(args, "eval_micro_batch_size", None) or args.micro_batch_size)
     _megatron_validate_args(args)
 
     # always use varlen
@@ -224,6 +229,9 @@ def megatron_parse_args(extra_args_provider, skip_hf_validate=False):
         _validate_allgather_cp_supported(args, hf_config)
 
     args.rank = 0
-    args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
+    if getattr(args, "actor_node_gpus", None):
+        args.actor_num_nodes = len(args.actor_node_gpus)
+        args.actor_num_gpus_per_node = max(args.actor_node_gpus.values())
+    args.world_size = actor_world_size(args)
     args = _set_default_megatron_args(args)
     return args

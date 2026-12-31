@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from slime.utils.actor_layout import actor_world_size
 from slime.backends.sglang_utils.arguments import sglang_parse_args
 from slime.backends.sglang_utils.arguments import validate_args as sglang_validate_args
 from slime.backends.sglang_utils.external import apply_external_engine_info_to_args
@@ -37,6 +38,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
     def add_slime_arguments(parser):
         # Ray
         def add_cluster_arguments(parser):
+            from slime.utils.actor_layout import parse_actor_layout
+
+            parser.add_argument("--actor-node-gpus", type=parse_actor_layout, help="Ordered Ray node IP=count pairs, comma-separated")
             parser.add_argument("--actor-num-nodes", type=int, default=1, help="Number of nodes for training actor")
             parser.add_argument(
                 "--actor-num-gpus-per-node", type=int, default=8, help="Number of gpus per node for training actor"
@@ -363,6 +367,27 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "Values other than 1 select fully-async rollout by default and require separate GPUs."
                 ),
             )
+            parser.add_argument("--policy-head-chunk-tokens", type=int, default=0,
+                                help="Project only response rows in chunks for GRPO/GSPO. Zero disables.")
+            parser.add_argument("--attempt-end-step", type=int,
+                                help="Exclusive rollout boundary for this attempt, preserving the full LR horizon.")
+            parser.add_argument("--checkpoint-publish-interval", type=int,
+                                help="Optional multiple of --save-interval. Always publish the final save.")
+            parser.add_argument("--checkpoint-publish-dir", help="Publish verified immutable checkpoint copies here.")
+            parser.add_argument("--update-metrics-dir", help="Driver-owned, restartable optimizer update journal.")
+            parser.add_argument("--rollout-length-pools", action="store_true",
+                                help="Admit text requests directly to published engines by context, KV and slot capacity.")
+            parser.add_argument("--rollout-pool-reserve-tokens", type=int, default=0)
+            parser.add_argument("--rollout-repeat-count", type=int, default=0,
+                                help="Stop after this many adjacent identical token blocks. Zero disables.")
+            parser.add_argument("--rollout-repeat-period", type=int, default=16, help="Maximum block size in tokens.")
+            parser.add_argument("--allow-static-rollout-race", action="store_true",
+                                help="Declare prompts side-effect-free and allow distribution-changing backup sampling.")
+            parser.add_argument("--rollout-backup-delay-s", type=float)
+            parser.add_argument("--quarantine-failed-attempts", action="store_true",
+                                help="Exclude entire invalid draws before filtering and keep groups with >=2 valid draws.")
+            parser.add_argument("--allow-short-rollout-step", action="store_true",
+                                help="Schedule the incomplete final optimizer step with its actual trajectory count.")
             parser.add_argument(
                 "--sync-policy-binding",
                 action="store_true",
@@ -2214,7 +2239,7 @@ def slime_validate_args(args):
         if args.rollout_external:
             pass
         elif args.colocate and args.rollout_num_gpus is None:
-            args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
+            args.rollout_num_gpus = actor_world_size(args)
         elif args.rollout_num_gpus == 0:
             args.actor_num_gpus_per_node = 0
             args.actor_num_nodes = 0
@@ -2243,7 +2268,7 @@ def slime_validate_args(args):
         if args.offload_rollout is None:
             args.offload_rollout = True
         if args.rollout_num_gpus is None:
-            args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
+            args.rollout_num_gpus = actor_world_size(args)
         elif args.rollout_num_gpus == 0:
             logger.info("rollout_num_gpus is 0 under colocate; no local SGLang engines will be launched.")
 
@@ -2395,9 +2420,21 @@ def slime_validate_args(args):
         if args.eval_function_path is None:
             args.eval_function_path = "slime.rollout.sglang_rollout.generate_rollout"
 
+    from slime.data.publication import validate_attempt
+    from slime.rollout.generation_pool import validate_pool
+    from slime.rollout.quarantine import validate_quarantine
+    from slime.utils.actor_layout import validate_layout
     from slime.utils.sync_policy import validate_config as validate_sync_policy
 
     validate_sync_policy(args)
+    if getattr(args, "policy_head_chunk_tokens", 0):
+        from slime.backends.megatron_utils.policy_head import validate_policy_head
+
+        validate_policy_head(args)
+    validate_pool(args)
+    validate_quarantine(args)
+    validate_layout(args)
+    validate_attempt(args)
     if getattr(args, "max_rollout_staleness", None) is not None:
         from slime.utils.staleness import fully_async_metrics_enabled
 

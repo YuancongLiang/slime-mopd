@@ -10,6 +10,7 @@ import requests
 from sglang.srt.server_args import ServerArgs
 from urllib3.exceptions import NewConnectionError
 
+from slime.utils.actor_layout import actor_world_size
 from slime.backends.sglang_utils.external import get_server_info
 from slime.backends.sglang_utils.runtime import (
     launch_server_subprocess,
@@ -30,7 +31,7 @@ def get_base_gpu_id(args, rank):
     if args.colocate:
         start_index = (rank * num_gpus) % args.num_gpus_per_node
     else:
-        num_actor_gpus = 0 if args.debug_rollout_only else args.actor_num_gpus_per_node * args.actor_num_nodes
+        num_actor_gpus = 0 if args.debug_rollout_only else actor_world_size(args)
         start_index = (num_actor_gpus + rank * num_gpus) % args.num_gpus_per_node
     return start_index
 

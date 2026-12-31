@@ -97,16 +97,14 @@ def build_dp_schedule(
             "microbatch_group_size_per_vp_stage"}``.
         total_lengths: token count per sample, indexed globally.
         global_batch_size: number of rollouts (NOT training samples) per
-            training step. Number of training steps =
-            ``num_rollouts // global_batch_size``; trailing rollouts whose
-            samples don't fit are rejected unless allow_rollout_tail_drop is set.
+            training step. Incomplete steps require explicit short-step or
+            tail-drop policy. Short steps keep every trajectory intact.
         rollout_indices: rollout id for each sample (``samples[i].index``).
             Samples sharing the same id are kept together in one step.
 
     Returns:
         ``(partitions, micro_batch_indices, num_microbatches, global_batch_sizes)``.
-        ``global_batch_sizes[s]`` = rollout count for step s (constant
-        ``global_batch_size`` for every step).
+        ``global_batch_sizes[s]`` is the actual trajectory count for step s.
     """
     if len(rollout_indices) != len(total_lengths) or global_batch_size <= 0:
         raise ValueError("DP schedule requires a positive global batch size and one rollout ID per sample")
@@ -134,11 +132,16 @@ def build_dp_schedule(
     rollout_ids = list(rollout_id_to_samples.keys())
 
     num_steps, tail = divmod(len(rollout_ids), global_batch_size)
+    short = getattr(args, "allow_short_rollout_step", False)
+    if short and (not args.use_dynamic_batch_size or getattr(args, "allow_rollout_tail_drop", False)):
+        raise ValueError("Short rollout steps require dynamic packing without tail dropping")
+    if short and tail:
+        num_steps += 1
     assert num_steps >= 1, (
         f"num_rollouts ({len(rollout_ids)}) < global_batch_size ({global_batch_size}); "
         f"need at least one rollout per step."
     )
-    if tail:
+    if tail and not short:
         if not getattr(args, "allow_rollout_tail_drop", False):
             raise ValueError(
                 f"DP schedule would drop {tail} of {len(rollout_ids)} trajectories with "
@@ -151,11 +154,25 @@ def build_dp_schedule(
     num_microbatches: list[int] = []
     global_batch_sizes: list[int] = []
 
-    for step_i in range(num_steps):
-        step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
+    ends = [min((i + 1) * global_batch_size, len(rollout_ids)) for i in range(num_steps)]
+    if short and tail:
+        # If the tail cannot feed every rank, move whole trajectories across
+        # the preceding boundaries. Never duplicate rows to fill an empty rank.
+        for i in range(num_steps - 1, 0, -1):
+            cursor = ends[i]
+            rows = 0
+            while cursor > 0 and rows < align_to:
+                cursor -= 1
+                rows += len(rollout_id_to_samples[rollout_ids[cursor]])
+            ends[i - 1] = min(ends[i - 1], cursor)
+
+    for step_i, end in enumerate(ends):
+        step_rollouts = rollout_ids[ends[step_i - 1] if step_i else 0 : end]
         sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
         step_lengths = [total_lengths[i] for i in sample_indices]
-        global_batch_sizes.append(global_batch_size)
+        global_batch_sizes.append(len(step_rollouts))
+        if short and len(sample_indices) < align_to:
+            raise ValueError(f"Step {step_i} has too few segments ({len(sample_indices)}) for alignment {align_to}")
         assert len(sample_indices) >= dp_size, (
             f"step {step_i}: {len(sample_indices)} samples < dp_size {dp_size}; "
             f"each step needs at least one sample per rank."
@@ -171,6 +188,10 @@ def build_dp_schedule(
             micro_batch_size=getattr(args, "micro_batch_size", None),
             balance_by_flops=args.balance_by_flops,
         )
+
+        if short and args.balance_by_flops and any(sum(step_lengths[j] for j in mb) > max_per_bin for mb in step_mbs):
+            # Preserve the memory limit if FLOPs balancing overfilled a bin.
+            step_mbs = first_fit_pack(step_lengths, max_per_bin)
 
         # 2. Align mbs count to a multiple of ``align_to``.
         target_K = max(((len(step_mbs) + align_to - 1) // align_to) * align_to, align_to)
@@ -221,6 +242,8 @@ def build_dp_schedule(
             for rank_bins in rank_mbs_idx:
                 rank_bins.sort(key=sizes.__getitem__, reverse=True)
 
+        if short and any(sum(step_lengths[i] for i in mb) > max_per_bin for mb in step_mbs):
+            raise ValueError("A packed microbatch exceeds the token limit")
         scheduled = [i for rank in rank_mbs_idx for mb in rank for i in step_mbs[mb]]
         if (
             any(len(rank) != num_mbs_per_rank for rank in rank_mbs_idx)
@@ -238,4 +261,6 @@ def build_dp_schedule(
                 partitions[r].extend(sample_indices[i] for i in mbs_locals)
                 micro_batch_indices[r].append(list(range(local_start, local_start + len(mbs_locals))))
 
+    if short and sorted(i for part in partitions for i in part) != list(range(len(total_lengths))):
+        raise ValueError("Dynamic schedule must cover every physical segment exactly once")
     return partitions, micro_batch_indices, num_microbatches, global_batch_sizes

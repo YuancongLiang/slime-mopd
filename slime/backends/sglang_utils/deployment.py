@@ -6,6 +6,7 @@ import random
 import time
 from typing import Any
 
+from slime.utils.actor_layout import actor_world_size
 from slime.backends.sglang_utils.disaggregation import start_epd_server_groups, start_pd_server_groups
 from slime.backends.sglang_utils.engine_group import RolloutServer, ServerGroupPlacement
 from slime.backends.sglang_utils.external import start_external_rollout_servers
@@ -66,14 +67,14 @@ def _compute_rollout_offset(args) -> int:
     """Offset (in placement-group bundle slots) where rollout GPUs start."""
     if args.debug_train_only or args.debug_rollout_only or args.colocate:
         return 0
-    return args.actor_num_nodes * args.actor_num_gpus_per_node
+    return actor_world_size(args)
 
 
 def _compute_megatron_num_gpus(args) -> int:
     """Total number of Megatron GPU slots in the placement group."""
     if args.debug_rollout_only:
         return 0
-    return args.actor_num_nodes * args.actor_num_gpus_per_node
+    return actor_world_size(args)
 
 
 def start_rollout_servers(args, pg) -> tuple[dict[str, Any], list[Any]]:

@@ -82,13 +82,14 @@ class TrainRayActor(RayActor):
 
                 pynvml.nvmlInit()
 
-                local_rank = int(os.environ["RANK"]) % args.num_gpus_per_node
-
-                handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
-                pynvml.nvmlDeviceSetCpuAffinity(handle)
-
-                logger.info(f"Set NUMA affinity for GPU {local_rank}")
-                pynvml.nvmlShutdown()
+                try:
+                    # CUDA's visible ordinal and Ray's ID may both differ from NVML's physical index.
+                    uuid = str(torch.cuda.get_device_properties(local_rank).uuid)
+                    handle = pynvml.nvmlDeviceGetHandleByUUID(uuid if uuid.startswith("GPU-") else "GPU-" + uuid)
+                    pynvml.nvmlDeviceSetCpuAffinity(handle)
+                    logger.info("Set NUMA affinity for GPU %s", uuid)
+                finally:
+                    pynvml.nvmlShutdown()
 
         except ImportError:
             logger.info("Warning: pynvml not available, skipping NUMA affinity setup")

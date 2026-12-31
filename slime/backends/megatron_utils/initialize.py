@@ -96,10 +96,14 @@ def init(args):
     with tokenizer_lock:
         _build_tokenizer(args)
     # We won't use this. initialize to pass some validation in megatron.
+    bootstrap = args.global_batch_size
+    if getattr(args, "allow_short_rollout_step", False):
+        multiple = args.micro_batch_size * args.data_parallel_size
+        bootstrap = ((bootstrap + multiple - 1) // multiple) * multiple
     init_num_microbatches_calculator(
         args.rank,
         args.rampup_batch_size,
-        args.global_batch_size,
+        bootstrap,
         args.micro_batch_size,
         args.data_parallel_size,
         args.decrease_batch_size_if_needed,

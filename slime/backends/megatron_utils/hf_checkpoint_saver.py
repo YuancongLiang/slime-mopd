@@ -348,6 +348,10 @@ def _get_node_save_layout(args) -> tuple[int, int, bool, list[int]]:
 
     world_size = dist.get_world_size()
     rank = dist.get_rank()
+    if getattr(args, "actor_node_gpus", None):
+        from slime.utils.actor_layout import writer_layout
+
+        return writer_layout(args.actor_node_gpus, world_size, rank)
     gpus_per_node = int(getattr(args, "actor_num_gpus_per_node", None) or getattr(args, "num_gpus_per_node", 1) or 1)
     gpus_per_node = max(1, gpus_per_node)
     inferred_nodes = max(1, math.ceil(world_size / gpus_per_node))

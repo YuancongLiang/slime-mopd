@@ -138,6 +138,7 @@ class GenerateState(metaclass=SingletonMeta):
             assert self.dp_counts[dp_rank] >= 0
 
     def reset(self) -> None:
+        self.generation_pool = None
         self.remaining_batch_size = 0
         self.pendings = set()
         self.aborted = False
@@ -223,16 +224,22 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             headers = {"X-SMG-Routing-Key": sample.session_id}
 
     with trace_span(sample, "sglang_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
-        output = await post(
-            url,
-            payload,
-            headers=headers,
-            score_centering_top_k=(
-                (0 if args.rollout_top_p < 1 else args.score_centering_top_k)
-                if getattr(args, "use_score_centering", False)
-                else None
-            ),
-        )
+        if pool := getattr(state, "generation_pool", None):
+            if "input_ids" not in payload:
+                raise ValueError("Length pool requires exact prompt token IDs")
+            output, details = await pool.generate(payload)
+            sample.metadata = dict(sample.metadata or {}, generation=details)
+        else:
+            output = await post(
+                url,
+                payload,
+                headers=headers,
+                score_centering_top_k=(
+                    (0 if args.rollout_top_p < 1 else args.score_centering_top_k)
+                    if getattr(args, "use_score_centering", False)
+                    else None
+                ),
+            )
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
 
     if "routed_experts_start_len" in payload:
@@ -344,6 +351,9 @@ async def generate_and_rm(
 
         with state.dp_rank_context() as _:
             custom_func_path = sample.generate_function_path or args.custom_generate_function_path
+            pooled = getattr(state, "generation_pool", None) is not None
+            if pooled and custom_func_path and args.rollout_backup_delay_s is not None:
+                raise ValueError("Backup requests are forbidden for custom generators")
             generate_func = load_function(custom_func_path) if custom_func_path is not None else generate
 
             if custom_func_path is not None and "evaluation" in inspect.signature(generate_func).parameters:
@@ -363,9 +373,9 @@ async def generate_and_rm(
 
                     urls = {get_model_url(args, getattr(args, "model_name", None))}
                     urls.update(getattr(args, "sync_student_urls", ()))
-                    sync_token = sync_student_requests.set((urls, histories))
+                    sync_token = sync_student_requests.set((urls, histories, state.generation_pool) if pooled else (urls, histories))
             try:
-                if getattr(generate_func, "abort_mode", None) == "request":
+                if pooled or getattr(generate_func, "abort_mode", None) == "request":
                     sample = await _run_request_abortable_generate(state, sample, generate_call)
                 else:
                     sample = await _run_server_abort_generate(state, generate_call)
@@ -374,6 +384,10 @@ async def generate_and_rm(
                     request_histories.reset(binding)
                     if sync_capture:
                         sync_student_requests.reset(sync_token)
+            if pooled and custom_func_path and not histories and not state.aborted:
+                segments = sample if isinstance(sample, list) else [sample]
+                if any(s.response_length and not invalid_reason(s) for s in segments):
+                    raise ValueError("Custom generator bypassed the length pool. Use slime.utils.http_utils.post.")
             if tracked and histories:
                 restore_generation_versions(sample, histories)
     finally:
@@ -588,9 +602,17 @@ async def generate_rollout_async(
     state.args = args
     initial = max(target_data_size, args.over_sampling_batch_size)
     budget = ResamplingBudget(args, rollout_id, initial_surplus=initial - target_data_size)
+    quarantine = getattr(args, "quarantine_failed_attempts", False)
+    rejected = []
+    quarantined = admitted = 0
     available = initial + budget.max_extra
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc="Rollout generation")
     try:
+        pool = None
+        if getattr(args, "rollout_length_pools", False):
+            from slime.rollout.generation_pool import GenerationPool
+
+            pool = state.generation_pool = await GenerationPool.discover(args)
         while len(data) < target_data_size:
             while state.remaining_batch_size < target_data_size:
                 count = min(args.over_sampling_batch_size, available)
@@ -620,7 +642,18 @@ async def generate_rollout_async(
                 if keep_all_samples:
                     all_data.append(group)
 
-                verdict = call_dynamic_filter(dynamic_filter, args, group)
+                if quarantine:
+                    from slime.rollout.filter_hub.base_types import DynamicFilterOutput
+                    from slime.rollout.quarantine import bind_group, isolate
+
+                    kept, receipt = isolate(args, group)
+                    if len(kept) < 2:
+                        failures = tuple((d["reason"], d.get("evidence")) for d in receipt["failed"])
+                        verdict = DynamicFilterOutput(False, "too_few_valid_draws", failures=failures)
+                    else:
+                        verdict = call_dynamic_filter(dynamic_filter, args, kept)
+                else:
+                    verdict = call_dynamic_filter(dynamic_filter, args, group)
                 metric_gatherer.on_group_completed(verdict)
                 if should_drop_dynamic_filter_output(
                     verdict, remaining_batch_size=state.remaining_batch_size, target_data_size=target_data_size
@@ -636,10 +669,18 @@ async def generate_rollout_async(
                     metric_gatherer.on_dynamic_filter_drop(reason=verdict.reason)
                     state.remaining_batch_size -= 1
                     if len(data) < target_data_size:
+                        if quarantine:
+                            rejected.append(dict(receipt, rejection=verdict.reason))
                         budget.reject(verdict)
                     continue
 
                 if len(data) < target_data_size:
+                    if quarantine:
+                        bind_group(kept, receipt, rejected)
+                        rejected.clear()
+                        quarantined += len(receipt["failed"])
+                        admitted += len(kept)
+                        group = kept
                     budget.accept()
                     sample = group[0][0] if isinstance(group[0], list) else group[0]
                     if do_print:
@@ -685,6 +726,11 @@ async def generate_rollout_async(
         output = await asyncio.to_thread(
             finalize_rollout_groups, args, rollout_id, data, metric_gatherer.collect(), controller=controller
         )
+    if pool is not None:
+        output.metrics.update({f"rollout/pool/{key}": value for key, value in pool.metrics.items()})
+    if quarantine:
+        output.metrics.update({"rollout/quarantined_attempts": quarantined, "rollout/effective_attempts": admitted,
+                               "rollout/actual_k_mean": admitted / len(data)})
     return output, aborted_samples
 
 

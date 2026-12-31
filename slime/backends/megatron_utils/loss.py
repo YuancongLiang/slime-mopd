@@ -1168,15 +1168,21 @@ def policy_loss_function(
     response_lengths = batch["response_lengths"]
     total_lengths = batch["total_lengths"]
 
-    _, log_probs_and_entropy = get_log_probs_and_entropy(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=total_lengths,
-        response_lengths=response_lengths,
-        with_entropy=True,
-        **get_rollout_top_p_logprob_kwargs(args, batch),
-    )
+    if getattr(args, "policy_head_chunk_tokens", 0):
+        from .policy_head import PolicyStatistics
+
+        stats = PolicyStatistics(logits.flatten(), batch["_policy_entropy"])
+        log_probs_and_entropy = stats.split(response_lengths)
+    else:
+        _, log_probs_and_entropy = get_log_probs_and_entropy(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=True,
+            **get_rollout_top_p_logprob_kwargs(args, batch),
+        )
 
     log_probs = log_probs_and_entropy["log_probs"]
     # Snapshot the per-sample policy log-probs for the train debug dump (no-op

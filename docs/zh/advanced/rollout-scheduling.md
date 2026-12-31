@@ -1,5 +1,7 @@
 # 同步、partial 与 distributed fully async rollout
 
+关于分块策略头、非均匀节点、尾批、失败隔离和分池开关，见[长序列策略训练、调度与恢复](optional-training-controls.md)。
+
 这是三个独立决定：**何时交给训练一个 batch**、**未完成的生成能否续跑**、**rollout 状态存在哪里**。{ref}`实验室 <lab>`用时间线展示组合效果，并导出真实参数。
 
 | 选择 | 训练边界上的生成行为 | 未完成工作去哪里 |

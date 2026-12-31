@@ -73,6 +73,7 @@ class BatchBuilder:
                 "gspo_ratio_scope",
                 "allow_partial_rollout_groups",
                 "allow_rollout_tail_drop",
+                "allow_short_rollout_step",
                 "log_passrate",
                 "sync_policy_binding",
                 "rewards_normalization",
@@ -510,7 +511,7 @@ class BatchBuilder:
 
         interval = getattr(self.args, "routing_agreement_interval", 0)
         sampled = interval and self.rollout_id % interval == 0
-        if "opd_targets" in train_data or sampled or sync_policy.enabled(self.args):
+        if "opd_targets" in train_data or sampled or sync_policy.enabled(self.args) or getattr(self.args, "update_metrics_dir", None):
             train_data["weight_versions"] = [sample.weight_versions for sample in samples]
         if sampled and dead_sample_indices and routing_replay_enabled:
             # The zero-filled fallback for uncaptured samples is ambiguous for top-1.
@@ -529,7 +530,9 @@ class BatchBuilder:
             # replay must not read the full token or R3 payload on the manager.
             reference = data if isinstance(data, DiskPayloadRef) else self.publish_converted(data)
             selection = {"total_lengths": None, "rollout_ids": None}
-            if sync_policy.enabled(self.args):
+            if getattr(self.args, "update_metrics_dir", None):
+                selection["response_lengths"] = None
+            if sync_policy.enabled(self.args) or getattr(self.args, "update_metrics_dir", None):
                 selection["weight_versions"] = None
             data = reference.load(selection=selection)
         total_lengths = data.get("total_lengths")
@@ -583,6 +586,11 @@ class BatchBuilder:
                     "global_batch_sizes": global_batch_sizes,
                 }
             )
+        stats = None
+        if getattr(self.args, "update_metrics_dir", None):
+            from slime.observability.update_journal import rollout_statistics
+
+            stats = rollout_statistics(data, partitions, micro_batch_indices, num_microbatches)
         result = []
         for rank, partition in enumerate(partitions):
             schedule = {
@@ -591,6 +599,9 @@ class BatchBuilder:
                 "num_microbatches": num_microbatches,
                 "micro_batch_indices": micro_batch_indices[rank],
             }
+            if stats is not None:
+                schedule["update_statistics"] = stats
+                schedule["update_summary"] = getattr(self, "update_summary", {})
             if transport == "straw":
                 selection = {key: partition for key in fields}
                 # Training's pass-rate and load metrics use the global arrays;

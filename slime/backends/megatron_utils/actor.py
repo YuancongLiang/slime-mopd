@@ -450,9 +450,16 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)
         else:
-            with collector.time("learner"):
+            from slime.observability.logging_utils import collect_update_metrics
+
+            capture = collect_update_metrics() if getattr(self.args, "update_metrics_dir", None) else nullcontext()
+            with collector.time("learner"), capture as summary:
                 self.train_actor(rollout_id, rollout_data, external_data=external_data)
             result = finish_learner(self.args)
+            if getattr(self.args, "update_metrics_dir", None):
+                result = dict(result or {}, _update_records=self._update_records,
+                              _summary={**rollout_data.get("update_summary", {}), **summary})
+                self._update_records = None
 
         if self.args.offload_train:
             del rollout_data
@@ -630,7 +637,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.args, self.weight_updater.weight_version, accelerator.device()
                 ).activate()
             with timer("actor_train"), replay_context, target_context, agreement_context:
-                train(
+                self._update_records = train(
                     rollout_id,
                     self.model,
                     self.optimizer,

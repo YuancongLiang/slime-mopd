@@ -4,6 +4,8 @@ import time
 import ray
 
 from slime.data.checkpoint import save_checkpoint
+from slime.data.publication import Publisher, attempt_end
+from slime.observability.update_journal import UpdateJournal
 from slime.observability.logging_utils import configure_logger, finish_tracking, init_tracking
 from slime.observability.opd_metrics import PipelineMetrics
 from slime.opd.config import enabled as full_vocab_opd
@@ -19,10 +21,17 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
 
         return train_loop(args, pgs, rollout_manager, num_rollout_per_epoch)
 
+    with Publisher(args) as publisher:
+        return _run(args, pgs, rollout_manager, num_rollout_per_epoch, publisher)
+
+
+def _run(args, pgs, rollout_manager, num_rollout_per_epoch, publisher):
     opd_metrics = PipelineMetrics(args)
     release_train = args.release_train
 
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
+    end = attempt_end(args)
+    journal = UpdateJournal(args)
 
     if args.offload_rollout and not release_train:
         ray.get(rollout_manager.onload_weights.remote())
@@ -53,13 +62,15 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 critic_model.clear_memory()
 
     # train loop.
-    for rollout_id in range(args.start_rollout_id, args.num_rollout):
+    for rollout_id in range(args.start_rollout_id, end):
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
         opd_metrics.begin()
+        started = time.perf_counter()
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
 
+        ready = time.perf_counter()
         if args.offload_rollout:
             ray.get(rollout_manager.offload.remote())
 
@@ -81,11 +92,15 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         # model/optimizer or this data progress have a durable joint checkpoint.
         ray.get(rollout_manager.training_completed.remote(rollout_id))
 
+        journal.record(rollout_id, learner_results, rollout_s=ready - started, learner_s=time.perf_counter() - ready)
         excluded_s = 0.0
-        if release_train or should_run_periodic_action(
+        last_save = getattr(args, "attempt_end_step", None) == rollout_id + 1
+        if last_save or release_train or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
             save_start = time.perf_counter()
+            publisher.wait()
+            journal.checkpoint(args, rollout_id)
             save_checkpoint(
                 args,
                 rollout_id,
@@ -95,6 +110,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 actor_trains=actor_trains,
             )
 
+            publisher.submit(rollout_id)
             excluded_s = time.perf_counter() - save_start
 
         offload_train(actor_trains)
@@ -102,7 +118,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             ray.get(rollout_manager.onload_weights.remote())
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         actor_model.update_weights()
-        if getattr(args, "check_final_weight_update_equal", False) and rollout_id + 1 == args.num_rollout:
+        if getattr(args, "check_final_weight_update_equal", False) and rollout_id + 1 == end:
             # Admission stays paused until the trained weights are fully restored.
             # The startup snapshot only covers the original HF checkpoint.
             ray.get(rollout_manager.check_weights.remote(action="snapshot"))
@@ -112,7 +128,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             logging.getLogger(__name__).info("Final actor weight equality check passed after rollout %s", rollout_id)
         # Final evaluation uses the synchronized engines directly. Keep training
         # producers paused when no later rollout will consume their new work.
-        if rollout_id + 1 < args.num_rollout:
+        if rollout_id + 1 < end:
             ray.get(rollout_manager.resume_rollout_admission.remote(was_paused))
 
         if args.offload_rollout:

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import ray
 
+from slime.utils.actor_layout import actor_world_size
 from slime.ray.training_recovery import retained_rollout_configuration
 from slime.ray.utils import Lock
 from slime.utils.cleanup import Cleanup
@@ -128,6 +129,10 @@ class ServingCluster:
         from slime.backends.sglang_utils.engine_group import reset_weights_update_groups
         from slime.ray.placement_group import _create_placement_group
 
+        previous = list((getattr(self.args, "actor_node_gpus", None) or {}).items())
+        current = list((getattr(args, "actor_node_gpus", None) or {}).items())
+        if args.colocate and previous != current:
+            raise ValueError("Cannot change the retained IPC layout")
         self.validate_attachment(args)
         args = copy.deepcopy(args)
         # Only a validated successor may touch the old trainer's resources.
@@ -135,16 +140,16 @@ class ServingCluster:
         self.health_monitoring_pause()
         self.release_trainers()
         reused = self.attachments > 0
-        count = args.actor_num_nodes * args.actor_num_gpus_per_node
+        count = actor_world_size(args)
         actor_pg = self.placements["actor"]
         if args.colocate:
             # This placement is shared with live serving, so it cannot be resized.
             if count > len(actor_pg[1]):
                 raise ValueError("Restarted colocated trainer exceeds the retained GPU placement")
-        elif not args.debug_rollout_only and count != len(actor_pg[1]):
+        elif not args.debug_rollout_only and (count != len(actor_pg[1]) or previous != current):
             if actor_pg[0] is not None:
                 remove_placement_group(actor_pg[0])
-            self.placements["actor"] = _create_placement_group(count)
+            self.placements["actor"] = _create_placement_group(count, **({"actor_layout": dict(current)} if current else {}))
             self.placements["critic"] = self.placements["actor"] if args.use_critic else None
         if reused:
             # NCCL groups and a possibly held lock belong to the old trainer.

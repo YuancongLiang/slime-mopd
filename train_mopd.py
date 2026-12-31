@@ -5,6 +5,8 @@ import time
 import ray
 
 from slime.data.checkpoint import save_checkpoint
+from slime.data.publication import Publisher, attempt_end
+from slime.observability.update_journal import UpdateJournal
 from slime.observability.logging_utils import configure_logger
 from slime.observability.opd_metrics import PipelineMetrics
 from slime.opd.config import enabled
@@ -40,16 +42,24 @@ def validate_coordinator(args):
 
 
 def train_loop(args, pgs, rollout_manager, per_epoch):
+    with Publisher(args) as publisher:
+        return _run(args, pgs, rollout_manager, per_epoch, publisher)
+
+
+def _run(args, pgs, rollout_manager, num_rollout_per_epoch, publisher):
     config = args.opd_resolved
+    per_epoch = num_rollout_per_epoch
     opd_metrics = PipelineMetrics(args)
     actor, _ = create_training_models(args, pgs, rollout_manager)
+    end = attempt_end(args)
+    journal = UpdateJournal(args)
     actor.update_weights()
     ray.get(rollout_manager.training_ready.remote())
     pending = prefetched = None
     try:
         if args.eval_interval is not None and not args.skip_eval_before_train:
             ray.get(submit_rollout(rollout_manager, actor, config, args.start_rollout_id, evaluation=True))
-        for rollout_id in range(args.start_rollout_id, args.num_rollout):
+        for rollout_id in range(args.start_rollout_id, end):
             step_start = time.perf_counter()
             opd_metrics.begin()
             if prefetched is None:
@@ -58,14 +68,19 @@ def train_loop(args, pgs, rollout_manager, per_epoch):
                 current, prefetched = prefetched, None
             rollout_ready = time.perf_counter()
             checkpoint_due = should_run_periodic_action(rollout_id, args.save_interval, per_epoch, args.num_rollout)
-            if should_prefetch(config, rollout_id, args.num_rollout, checkpoint_due):
+            checkpoint_due |= getattr(args, "attempt_end_step", None) == rollout_id + 1
+            if should_prefetch(config, rollout_id, end, checkpoint_due):
                 pending = rollout_manager.generate.remote(rollout_id + 1)
             learner_results = ray.get(actor.async_train(rollout_id, current))
             ray.get(rollout_manager.training_completed.remote(rollout_id))
             trained = time.perf_counter()
             excluded_s = 0.0
+            journal.record(rollout_id, learner_results, rollout_s=rollout_ready - step_start, learner_s=trained - rollout_ready)
             if checkpoint_due:
+                publisher.wait()
+                journal.checkpoint(args, rollout_id)
                 save_checkpoint(args, rollout_id, actor, None, rollout_manager, actor_trains=True)
+                publisher.submit(rollout_id)
                 excluded_s = time.perf_counter() - trained
             # Finish student generation before publishing; teacher prefill is frozen and may continue.
             if pending is not None:

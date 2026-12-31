@@ -415,7 +415,14 @@ class RolloutManager:
             self.servers = ray.get(self.serving.try_ci_fault_injection.remote())
         if sync_policy.enabled(self.args):
             self._check_sync_policy()
-        result = self._generate(rollout_id, start_time)
+        if getattr(self.args, "update_metrics_dir", None):
+            from slime.observability.logging_utils import collect_update_metrics
+
+            with collect_update_metrics() as summary:
+                self.batch_builder.update_summary = summary
+                result = self._generate(rollout_id, start_time)
+        else:
+            result = self._generate(rollout_id, start_time)
         if self.serving is not None:
             # Refresh the local snapshot before offload/pause can target a dead
             # actor. Replacement engines are created only before weight update.
@@ -441,6 +448,11 @@ class RolloutManager:
                         "Restore the joint checkpoint to regenerate prompts"
                     )
             logger.info("Replaying retained rollout %s with the current trainer parallelism", rollout_id)
+            if getattr(self.args, "quarantine_failed_attempts", False):
+                from slime.rollout.quarantine import validate_receipts
+
+                self.admission = validate_receipts(self.recovery.load_raw(rollout_id), self.args.n_samples_per_prompt,
+                                                   self.args.rollout_batch_size)
             if batch.converted is not None:
                 # Conversion already succeeded: reuse rewards and tokens and
                 # build only the partitions for this trainer's DP layout.
@@ -460,6 +472,10 @@ class RolloutManager:
                 self.batch_builder.raw_ref = batch.raw
         else:
             data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+            if getattr(self.args, "quarantine_failed_attempts", False):
+                from slime.rollout.quarantine import validate_receipts
+
+                self.admission = validate_receipts(data, self.args.n_samples_per_prompt, self.args.rollout_batch_size)
             if sync_policy.enabled(self.args):
                 self._check_sync_policy()
                 sync_policy.validate_histories([s.weight_versions for s in data], self.weight_version, len(data))
@@ -545,6 +561,10 @@ class RolloutManager:
                 paused.append((consumer, consumer.pause()))
             self.data_source.save(rollout_id)
             self.batch_builder.save(rollout_id)
+            if getattr(self.args, "quarantine_failed_attempts", False):
+                from slime.rollout.quarantine import checkpoint_receipts
+
+                checkpoint_receipts(self.args, rollout_id, self.admission)
         finally:
             # Resume only consumers that this save paused, even if saving fails.
             # Recovery may have deliberately left other consumers paused.
@@ -563,6 +583,10 @@ class RolloutManager:
             # progress and replay retained batches rather than rereading prompts.
             return
 
+        if getattr(self.args, "quarantine_failed_attempts", False) and rollout_id is not None and rollout_id >= 0:
+            from slime.rollout.quarantine import checkpoint_receipts
+
+            checkpoint_receipts(self.args, rollout_id)
         source_restore = self.data_source.load(rollout_id)
         # Custom sources keep their existing load() contract; only the built-in
         # queue returns a source/builder restoration handoff.

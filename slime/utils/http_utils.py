@@ -350,10 +350,14 @@ def _init_ray_distributed_post(args):
 
 
 async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
-    output = await _dispatch_post(url, payload, max_retries, headers, timeout, score_centering_top_k)
+    capture = sync_student_requests.get()
+    if capture is not None and len(capture) == 3 and url in capture[0]:
+        output, details = await capture[2].generate(payload)
+        output["meta_info"]["generation_pool"] = details
+    else:
+        output = await _dispatch_post(url, payload, max_retries, headers, timeout, score_centering_top_k)
     # A custom adapter can merge multiple requests into one sample and retain
     # only its final version. Capture every student reply before that merge.
-    capture = sync_student_requests.get()
     if capture is not None and url in capture[0]:
         from slime.utils.staleness import generation_versions
 

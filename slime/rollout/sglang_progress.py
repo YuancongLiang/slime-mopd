@@ -76,6 +76,10 @@ async def read_generation(lines, progress):
             if not seen:
                 first_version = meta.get("weight_version")
             progress.observe(meta.get("weight_version"), count - seen)
+            if not meta.get("finish_reason") and hasattr(progress, "stop"):
+                captured = pairs if incremental else meta["output_token_logprobs"]
+                if progress.stop(captured[seen:count]):
+                    meta["finish_reason"] = {"type": "repetition"}
             seen = count
         if meta.get("finish_reason"):
             if count and "weight_versions" not in meta and str(meta.get("weight_version")) != str(first_version):

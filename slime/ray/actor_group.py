@@ -62,6 +62,8 @@ class RayTrainGroup:
 
     def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor):
         world_size = self._num_nodes * self._num_gpus_per_node
+        if self.role == "actor" and getattr(self.args, "actor_node_gpus", None):
+            world_size = sum(self.args.actor_node_gpus.values())
 
         # Use placement group to lock resources for models of same type
         assert pg is not None

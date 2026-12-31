@@ -7,6 +7,7 @@ import ray
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from slime.utils.actor_layout import actor_world_size
 from slime.utils.cleanup import Cleanup
 
 from .actor_group import RayTrainGroup
@@ -42,13 +43,24 @@ def sort_key(x):
     return (node_ip_parts, int(gpu_id))
 
 
-def _create_placement_group(num_gpus, node_ips=None):
+def _create_placement_group(num_gpus, node_ips=None, *, actor_layout=None, engine_width=1):
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
         return None, [], []
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    if node_ips is not None:
+    if actor_layout:
+        nodes = {n["NodeManagerAddress"]: n["Resources"] for n in ray.nodes() if n["Alive"]}
+        slots = []
+        for ip, count in actor_layout.items():
+            resources = nodes.get(ip, {})
+            if (resources.get("GPU", 0) < count or resources.get("CPU", 0) < count
+                    or resources.get(f"node:{ip}", 0) < count * 0.001):
+                raise ValueError(f"Ray node {ip} cannot supply {count} learner bundles")
+            slots.extend([ip] * count)
+        for bundle, ip in zip(bundles, slots, strict=True):
+            bundle[f"node:{ip}"] = 0.001
+    elif node_ips is not None:
         if num_gpus % len(node_ips):
             raise ValueError("Explicit OPD placement requires equal GPU counts per selected node")
         nodes = {node["NodeManagerAddress"]: node for node in ray.nodes() if node["Alive"]}
@@ -96,6 +108,16 @@ def _create_placement_group(num_gpus, node_ips=None):
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    if actor_layout:
+        from slime.utils.actor_layout import rank_layout
+
+        try:
+            sorted_bundle_infos = rank_layout(actor_layout, gpu_ids, engine_width)
+        except BaseException:
+            from ray.util.placement_group import remove_placement_group
+
+            remove_placement_group(pg)
+            raise
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
@@ -111,7 +133,7 @@ def _create_placement_group(num_gpus, node_ips=None):
 
 
 def _get_placement_group_layout(args) -> tuple[int, int]:
-    actor_num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
+    actor_num_gpus = actor_world_size(args)
 
     if args.debug_train_only:
         return actor_num_gpus, 0
@@ -133,6 +155,10 @@ def _get_placement_group_layout(args) -> tuple[int, int]:
 def create_placement_groups(args):
     """Create placement groups for actor, critic, and rollout engines."""
 
+    actor_layout = getattr(args, "actor_node_gpus", None)
+    actor_options = {"actor_layout": actor_layout} if actor_layout else {}
+    if actor_layout and args.colocate:
+        actor_options["engine_width"] = args.rollout_num_gpus_per_engine
     layout = getattr(args, "opd_resolved", {}).get("placement")
     if layout and not args.debug_train_only:
         if len(layout["learner_nodes"]) != args.actor_num_nodes:
@@ -143,7 +169,7 @@ def create_placement_groups(args):
     if not args.colocate and not args.rollout_external and not args.debug_train_only and not args.debug_rollout_only:
         # Separate allocations let a restarted trainer resize without moving
         # the serving engines that still hold rollout state.
-        actor_pg = _create_placement_group(args.actor_num_nodes * args.actor_num_gpus_per_node, layout["learner_nodes"] if layout else None)
+        actor_pg = _create_placement_group(actor_world_size(args), layout["learner_nodes"] if layout else None, **actor_options)
         try:
             rollout_pg = _create_placement_group(args.rollout_num_gpus, layout["rollout_nodes"] if layout else None)
         except BaseException:
@@ -157,7 +183,7 @@ def create_placement_groups(args):
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus, **actor_options)
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
 

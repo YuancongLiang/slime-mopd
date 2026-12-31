@@ -502,7 +502,7 @@ def test_async_environment_failures_go_through_budget(monkeypatch):
         for reason, s in zip(("model_timeout", "judge_timeout"), group, strict=True):
             s.status, s.remove_sample = Sample.Status.ABORTED, True
             s.metadata.update(rollout_error=reason, rollout_record=f"{s.index}/record.json")
-        callback(NS(result=lambda: group))
+        callback(NS(result=lambda group=group: group))
     with pytest.raises(RuntimeError, match="consecutive failures") as exc:
         asyncio.run(asyncio.wait_for(fa._generate_rollout_async(args, 0, None), 3))
     worker.pause.assert_called_once_with(drain=False)
@@ -612,3 +612,47 @@ def test_local_worker_bounds_persistent_requeues(monkeypatch, status):
         fa.discard_rollout_group.assert_not_called()
     finally:
         worker.close()
+
+
+def test_quarantine_runs_before_normalization_and_tracks_replacements(state, monkeypatch):
+    from slime.rollout.quarantine import validate_receipts
+
+    args = settings(
+        n_samples_per_prompt=3,
+        quarantine_failed_attempts=True,
+        allow_partial_rollout_groups=True,
+        allow_short_rollout_step=True,
+        sync_policy_binding=True,
+        rollout_weight_version=7,
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=8000,
+    )
+    state.group_sampling_seeds.append(19)
+    calls = []
+
+    def get(count):
+        group = len(calls)
+        calls.append(count)
+        return [[Sample(group_index=group, index=group * 3 + j) for j in range(3)]]
+
+    async def generate(args, sample, params, evaluation=False):
+        i = sample.index
+        result = leaf(i, float(i % 3 == 0), weight_versions=["7"])
+        result.group_index = sample.group_index
+        if i in (1, 2, 4):
+            result.metadata = {"rollout_error": "judge_error"}
+        if i == 5:
+            result.status = Sample.Status.TRUNCATED
+        return result
+
+    monkeypatch.setattr(rollout, "load_function", lambda _: generate)
+    output, _ = asyncio.run(rollout.generate_rollout_async(args, 0, get))
+    kept = output.samples[0]
+    assert calls == [1, 1] and [s.index for s in kept] == [3, 5]
+    receipt, = validate_receipts(kept, 3, 1)
+    assert receipt["replaces"][0]["slot"] == 0
+    assert receipt["failed"][0]["draw"] == 1
+    assert output.metrics["rollout/actual_k_mean"] == 2
+    converted = BatchBuilder(args).convert(kept)
+    assert converted["rewards"] == pytest.approx([0.707107, -0.707107], abs=2e-6)
+    assert converted["passrate_metrics"]["coverage@3"] == 0

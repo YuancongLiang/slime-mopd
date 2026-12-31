@@ -1,4 +1,6 @@
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import wandb
 
@@ -41,8 +43,25 @@ def finish_tracking(args):
         logging.getLogger(__name__).exception("Failed to finish wandb run")
 
 
+_update_summary = ContextVar("update_summary", default=None)
+
+
+@contextmanager
+def collect_update_metrics():
+    summary = {}
+    binding = _update_summary.set(summary)
+    try:
+        yield summary
+    finally:
+        _update_summary.reset(binding)
+
+
 # TODO further refactor, e.g. put TensorBoard init to the "init" part
 def log(args, metrics, step_key: str):
+    if (summary := _update_summary.get()) is not None and step_key in ("rollout/step", "train/step"):
+        if step_key == "rollout/step":
+            summary.update({k: v for k, v in metrics.items() if k != step_key})
+        return
     if args.use_wandb:
         wandb.log(metrics)
 

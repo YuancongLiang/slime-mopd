@@ -202,6 +202,8 @@ def log_rollout_data(
             "_opd_cpu_inputs",
             "opd_domains",
             "weight_versions",
+            "update_statistics",
+            "update_summary",
             "routing_capture_present",
         }
         per_rollout_mean_keys = {
